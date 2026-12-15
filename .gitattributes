@@ -1,0 +1,8 @@
+# Store text as LF in the repository whatever line endings the working copy
+# has, so a checkout touched by Windows or OneDrive does not show every file
+# as modified.
+* text=auto
+
+# Windows scripts are checked out with CRLF.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
