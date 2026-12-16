@@ -43,6 +43,15 @@ review database. The same three can be given as `MICROBLEED_SOURCE_XLSX`,
 
 Input format, with a working example file: [`examples/`](examples/README.md).
 
+### Updating
+
+Unzip the new version over the old folder, or anywhere else. Nothing a reader
+has done lives in the program's folder when reading from a shared folder: their
+work is in the shared folder and in a copy under `%LOCALAPPDATA%`, and the list
+of shared folders they use is in their own settings, so a new version opens
+where the old one left off without re-linking. Readers still on an older
+version can keep working on the same shared folder meanwhile.
+
 ## Your data, not ours
 
 Nothing about the study this was written for is compiled in. What the sheet is
@@ -125,6 +134,15 @@ workbook coordinate; a click is taken as meant and grows from where it landed.
 a reader finished by hand, the proposal matched to Dice ≥ 0.9 two times in
 three; the third is why accepting is a key you press, not a default.
 
+### Other sequences, for looking
+
+**Preferences… → Sequences** adds up to two more sequences to the toolbar, on
+keys 4 and 5 — MPRAGE in one click (any file ending `MPRAGE.nii.gz`), or any
+other by the end of its filename. They are kept per database and per reader,
+and are for looking only: nothing can be drawn, moved or added on them, and
+masks are hidden on one that is not on the SWI grid. A case without the file
+just shows the button struck through.
+
 ### Where it is
 
 A reader's opinion is three things: the verdict, the comment, and where the
@@ -202,6 +220,19 @@ python tools/hub_admin.py init \\NAS\lab\MicrobleedReview `
     --data-root \\NAS\lab\MicrobleedReview\Data
 ```
 
+A new set of cases needs no database at all: lay it out as
+`<folder>/Data/<case>/<files>`, choose **Add shared folder…** and pick the folder
+(or its `Data` folder). The viewer offers to create the database there — a
+workbook, `hub.json` and `cases.json` — taking the findings of a workbook
+already in the folder if you want them. Built from scratch, the workbook is
+`case_list.xlsx`: one row per case, and nothing you need to open, since the
+results come from **Export results…**. A case with no findings gets a
+**case entry**: a row that stands for the whole scan, shown as *Whole scan · not
+read yet*; give it a verdict once the whole scan is read and the case turns
+green. Case folders added to `Data` later are offered at the next sign-in, and
+`cases.json` records who added them, and when (or who left them out). The same
+from the command line: `python tools/hub_admin.py init <folder>`.
+
 Then each reader, on their own PC, runs the viewer (the standalone build is
 enough), chooses **Use a shared folder…** in the dataset dialog and picks that
 folder — once; it is remembered — or sets `MICROBLEED_HUB`. A reader without a
@@ -211,8 +242,11 @@ to the share can edit the files.
 
 - **Browse read-only** opens the reader selected in the sign-in on one of their
   rounds — their progress, verdicts and masks — with nothing editable.
-- **Switch…** opens another round of the reader signed in, or goes back to the
-  sign-in for another reader.
+- **Switch…** opens another round of the reader signed in, goes back to the
+  sign-in for another reader, or opens **another database**.
+- The sign-in's **Database** list holds every shared folder you have opened;
+  pick one to switch to it, or add and forget folders from its `…` menu. If the
+  last one cannot be reached, the viewer offers this list instead of stopping.
 - A reader open on one PC is read-only on any other, so two PCs never write as
   one reader; one that has gone quiet for three minutes can be taken over.
 - The status bar says when the folder was last synced, and when it cannot be

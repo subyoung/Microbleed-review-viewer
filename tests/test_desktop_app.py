@@ -4469,12 +4469,814 @@ class HubModeTests(unittest.TestCase):
         # The reader is given back, so the next sign-in -- here or on any PC -- can take it.
         self.assertIsNone(self.hub.read_lock(self.shared, "Reader B"))
 
+    # ------------------------------------------------- extra sequences --
+    def add_extra_files(self, name: str = "_T1_MPRAGE.nii.gz", *, other_grid: bool = False) -> None:
+        """Give every phantom case an extra volume, removed again after the test."""
+
+        import nibabel as nib
+
+        for folder in sorted(Path(self.shared.data_root).iterdir()):
+            swi = next(folder.glob("*_GRE4_SWI_AffineRestored.nii.gz"))
+            image = nib.load(str(swi))
+            data = np.asarray(image.dataobj, dtype=np.float32)
+            affine = np.array(image.affine)
+            if other_grid:
+                data = data[::2, ::2, ::2].copy()
+                affine[:3, :3] *= 2.0
+            target = folder / f"{folder.name}{name}"
+            nib.save(nib.Nifti1Image(data, affine), str(target))
+            self.addCleanup(lambda path=target: path.unlink(missing_ok=True))
+
+    def configure_extras(self, extras) -> None:
+        import workstation
+
+        workstation.save_extras(self.settings.store, workstation.hub_key(self.shared.hub_id), extras)
+        self.addCleanup(self.desktop_app.apply_extra_sequences, [])
+
+    def test_an_added_mprage_gets_a_button_and_loads(self) -> None:
+        import workstation
+
+        self.add_extra_files()
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, _ws = self.open_window("Reader B")
+
+        button = window.modality_segments.button("extra1")
+        self.assertIsNotNone(button)
+        self.assertEqual(button.text(), "MPRAGE")
+        self.assertTrue(button.isEnabled())
+        window.set_modality("extra1")
+        self.assertEqual(window.current_modality, "extra1")
+        self.assertIsNotNone(window.volumes.get("extra1"))
+
+    def test_without_extras_there_is_no_fourth_button(self) -> None:
+        window, _ws = self.open_window("Reader B")
+        self.assertIsNone(window.modality_segments.button("extra1"))
+
+    def test_a_case_without_the_extra_strikes_it_and_stays_complete(self) -> None:
+        self.configure_extras([{"label": "FLAIR", "suffix": "NOPE.nii.gz"}])
+        window, ws = self.open_window("Reader B")
+
+        button = window.modality_segments.button("extra1")
+        self.assertFalse(button.isEnabled())
+        self.assertTrue(button.font().strikeOut())
+        listing = self.review_store.list_cases(ws.work_db, "Reader B", 1)
+        status = {item["case_id"]: item["file_status"] for item in listing}
+        self.assertEqual(status[window.current_case_id], "complete")
+        window.set_modality("extra1")
+        self.assertEqual(window.current_modality, "swi")
+
+    def test_nothing_can_be_drawn_or_recorded_on_an_extra(self) -> None:
+        import workstation
+
+        self.add_extra_files()
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, ws = self.open_window("Reader B")
+        window.set_modality("extra1")
+
+        self.assertFalse(self.desktop_app.can_segment("extra1"))
+        self.assertIn("looking only", window.segmentation_block() or "")
+        window.set_tool("brush")
+        self.assertIsNone(window.active_tool)
+        targets_before = len(window.targets)
+        window.set_tool("point")
+        self.assertEqual(window.active_tool, "point")
+        window.target_ras = tuple(value + 2.0 for value in window.marker_ras)
+        window.move_finding_here()
+        self.assertIn("looking only", window._status_label.text())
+        window.add_manual_microbleed()
+        self.assertEqual(len(window.targets), targets_before)
+        connection = self.review_store.connect(ws.work_db)
+        try:
+            rows = connection.execute("SELECT COUNT(*) FROM review_annotations").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(rows, 0)
+
+    def test_masks_are_hidden_on_an_extra_with_another_grid(self) -> None:
+        import workstation
+
+        self.add_extra_files(other_grid=True)
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, _ws = self.open_window("Reader B")
+        self.assertIsNotNone(window.label_volume)
+
+        window.set_modality("extra1")
+        self.assertFalse(window.grid_matches_labels("extra1"))
+        for panel in window.view_panels.values():
+            self.assertIsNone(panel.canvas._label_volume)
+        window.set_modality("swi")
+        for panel in window.view_panels.values():
+            self.assertIs(panel.canvas._label_volume, window.label_volume)
+
+    def test_masks_stay_on_an_extra_on_the_same_grid(self) -> None:
+        import workstation
+
+        self.add_extra_files()
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, _ws = self.open_window("Reader B")
+        window.set_modality("extra1")
+        self.assertTrue(window.grid_matches_labels("extra1"))
+        for panel in window.view_panels.values():
+            self.assertIs(panel.canvas._label_volume, window.label_volume)
+
+    def test_last_sequence_extra_falls_back_when_database_has_none(self) -> None:
+        self.settings.store.setValue("reading/default_modality", "last")
+        self.addCleanup(self.desktop_app.apply_extra_sequences, [])
+        ws = self.workspace("Reader B", "pc-last")
+        self.review_store.set_write_guard("Reader B")
+        first = self.review_store.start_new_session(ws.work_db, "Reader B")
+        case = self.review_store.list_cases(ws.work_db, "Reader B", 1)[0]["case_id"]
+        self.review_store.save_session_state(
+            ws.work_db, first["session_id"], {"case_id": case, "modality": "extra1"}
+        )
+        session = self.review_store.resume_session(ws.work_db, first["session_id"])
+        window = self.desktop_app.MicrobleedViewer(
+            ws.work_db, self.shared.data_root, session, settings=self.settings,
+        )
+        self.windows.append(window)
+        window.show()
+        self.assertTrue(self._wait_for(lambda: window.volumes.get(window.current_modality) is not None))
+        self.assertEqual(window.current_modality, "swi")
+
+    def test_key_4_selects_the_first_extra(self) -> None:
+        import workstation
+
+        self.add_extra_files()
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, _ws = self.open_window("Reader B")
+        callbacks = window._shortcut_callbacks()
+        callbacks["sequence_5"]()
+        self.assertEqual(window.current_modality, "swi")
+        callbacks["sequence_4"]()
+        self.assertEqual(window.current_modality, "extra1")
+
+    def settings_dialog(self):
+        import workstation
+
+        key = workstation.hub_key(self.shared.hub_id)
+        return self.desktop_app.SettingsDialog(self.settings, db_key=key, db_name="Phantom"), key
+
+    def test_settings_adds_mprage_once_and_caps_at_two(self) -> None:
+        dialog, _key = self.settings_dialog()
+        self.assertEqual(dialog.extras_rows, [])
+        dialog.add_mprage()
+        self.assertEqual(len(dialog.extras_rows), 1)
+        label, suffix = dialog.extras_rows[0]
+        self.assertEqual((label.text(), suffix.text()), ("MPRAGE", "MPRAGE.nii.gz"))
+        self.assertFalse(dialog.add_mprage_btn.isEnabled())
+        dialog.add_custom_extra()
+        self.assertEqual(len(dialog.extras_rows), 2)
+        self.assertFalse(dialog.add_custom_btn.isEnabled())
+        dialog.remove_extra(0)
+        self.assertEqual(len(dialog.extras_rows), 1)
+        self.assertTrue(dialog.add_mprage_btn.isEnabled())
+
+    def test_settings_rejects_a_clashing_extra_and_stays_open(self) -> None:
+        dialog, key = self.settings_dialog()
+        dialog.add_custom_extra()
+        label, suffix = dialog.extras_rows[0]
+        label.setText("QSM")
+        suffix.setText("T2.nii.gz")
+        dialog._apply()
+        self.assertNotEqual(dialog.result(), self.desktop_app.QDialog.DialogCode.Accepted)
+        self.assertIn("QSM", dialog.extras_error.text())
+        self.assertEqual(self.settings.extra_sequences(key), [])
+
+    def test_extras_survive_a_restart(self) -> None:
+        import workstation
+
+        dialog, key = self.settings_dialog()
+        dialog.add_mprage()
+        dialog._apply()
+        self.assertTrue(dialog.extras_changed)
+        reloaded = self.desktop_app.ViewerSettings(self.settings.store)
+        self.assertEqual(reloaded.extra_sequences(key), [workstation.MPRAGE_PRESET])
+
+    def test_settings_without_a_database_has_no_sequences_tab(self) -> None:
+        from PySide6.QtWidgets import QTabWidget
+
+        dialog = self.desktop_app.SettingsDialog(self.settings)
+        tabs = dialog.findChild(QTabWidget)
+        self.assertNotIn("Sequences", [tabs.tabText(index) for index in range(tabs.count())])
+
+    def test_removing_the_showing_extra_falls_back_to_swi(self) -> None:
+        from unittest import mock
+
+        import workstation
+
+        self.add_extra_files()
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, _ws = self.open_window("Reader B")
+        window.set_modality("extra1")
+        self.assertEqual(window.current_modality, "extra1")
+
+        def remove_and_accept(dialog):
+            dialog.remove_extra(0)
+            dialog._apply()
+            return self.desktop_app.QDialog.DialogCode.Accepted
+
+        with mock.patch.object(self.desktop_app.SettingsDialog, "exec", remove_and_accept):
+            window.open_settings()
+        self.assertTrue(self._wait_for(lambda: window.volumes.get("swi") is not None))
+        self.assertEqual(window.current_modality, "swi")
+        self.assertIsNone(window.modality_segments.button("extra1"))
+
+    def test_adding_an_extra_from_settings_shows_it_without_restarting(self) -> None:
+        from unittest import mock
+
+        self.add_extra_files()
+        self.addCleanup(self.desktop_app.apply_extra_sequences, [])
+        window, _ws = self.open_window("Reader B")
+        self.assertIsNone(window.modality_segments.button("extra1"))
+
+        def add_and_accept(dialog):
+            dialog.add_mprage()
+            dialog._apply()
+            return self.desktop_app.QDialog.DialogCode.Accepted
+
+        with mock.patch.object(self.desktop_app.SettingsDialog, "exec", add_and_accept):
+            window.open_settings()
+        self.assertTrue(self._wait_for(lambda: window.volumes.get("extra1") is not None))
+        self.assertTrue(window.modality_segments.button("extra1").isEnabled())
+
+    # ------------------------------------------------ remembered databases --
+    def test_saved_current_hub_wins_over_config_and_env_wins_over_both(self) -> None:
+        import workstation
+
+        configured = self.desktop_app.configured_hub
+        saved = os.environ.pop("MICROBLEED_HUB", None)
+        try:
+            config = {"paths": {"hub": "Z:/old"}}
+            store = self.settings.store
+            self.assertEqual(configured(config, store), Path("Z:/old"))
+            workstation.remember_hub(store, self.shared.root, self.shared.hub_id, "Phantom")
+            self.assertEqual(configured(config, store), self.shared.root)
+            os.environ["MICROBLEED_HUB"] = str(self.temp / "elsewhere")
+            self.assertEqual(configured(config, store), self.temp / "elsewhere")
+        finally:
+            os.environ.pop("MICROBLEED_HUB", None)
+            if saved is not None:
+                os.environ["MICROBLEED_HUB"] = saved
+
+    def test_a_v1_2_config_hub_is_adopted_into_the_list(self) -> None:
+        import workstation
+
+        self.desktop_app.adopt_legacy_hub(self.settings, {"paths": {"hub": str(self.shared.root)}})
+        recent = workstation.recent_hubs(self.settings.store)
+        self.assertEqual([Path(item["path"]) for item in recent], [self.shared.root])
+        self.assertEqual(workstation.current_hub(self.settings.store), self.shared.root)
+
+    def test_opening_a_hub_records_its_id_and_name(self) -> None:
+        import dataset_config
+        import workstation
+
+        target = self.temp / "config.json"
+        self.desktop_app.remember_hub(
+            dataset_config.load(target), self.shared.root, path=target,
+            store=self.settings.store, shared=self.shared,
+        )
+        recent = workstation.recent_hubs(self.settings.store)
+        self.assertEqual(recent[0]["hub_id"], self.shared.hub_id)
+        self.assertEqual(recent[0]["name"], self.shared.root.name)
+        self.assertEqual(Path(dataset_config.load(target)["paths"]["hub"]), self.shared.root)
+
+    def test_unreachable_current_hub_offers_the_picker(self) -> None:
+        import workstation
+
+        gone = self.temp / "unplugged"
+        workstation.remember_hub(self.settings.store, self.shared.root, self.shared.hub_id, "Phantom")
+        workstation.remember_hub(self.settings.store, gone, "gone-id", "Unplugged")
+        picker = self.desktop_app.DatabasePicker(self.settings, problem="The shared folder cannot be reached")
+        self.assertIn("cannot be reached", picker.problem_label.text())
+        listed = [Path(picker.database_list.item(row).data(256)) for row in range(picker.database_list.count())]
+        self.assertEqual(listed, [gone, self.shared.root])
+
+        picker.database_list.setCurrentRow(0)
+        picker._open_selected()
+        self.assertIsNone(picker.chosen)
+        self.assertTrue(picker.error_label.text())
+        picker.database_list.setCurrentRow(1)
+        picker._open_selected()
+        self.assertEqual(picker.chosen, self.shared.root)
+        self.assertEqual(picker.result(), self.desktop_app.QDialog.DialogCode.Accepted)
+
+    def test_picker_add_refuses_a_non_hub_folder(self) -> None:
+        picker = self.desktop_app.DatabasePicker(self.settings)
+        plain = self.temp / "plain"
+        plain.mkdir()
+        picker._ask_for_folder = lambda: str(plain)
+        picker._add_folder()
+        self.assertIsNone(picker.chosen)
+        self.assertIn("not a shared", picker.error_label.text())
+        picker._ask_for_folder = lambda: str(self.shared.root)
+        picker._add_folder()
+        self.assertEqual(picker.chosen, self.shared.root)
+
+    def test_picker_forget_drops_an_entry(self) -> None:
+        import workstation
+
+        gone = self.temp / "unplugged"
+        workstation.remember_hub(self.settings.store, gone, "gone-id", "Unplugged")
+        picker = self.desktop_app.DatabasePicker(self.settings)
+        picker.database_list.setCurrentRow(0)
+        picker._forget_selected()
+        self.assertEqual(picker.database_list.count(), 0)
+        self.assertEqual(workstation.recent_hubs(self.settings.store), [])
+
+    # ------------------------------------------------- switching databases --
+    def second_hub(self):
+        import shutil
+
+        root = self.temp / "nas2"
+        root.mkdir()
+        shutil.copy2(self.demo_dir / "findings.xlsx", root / "findings.xlsx")
+        return self.hub.Hub.create(root, workbook=root / "findings.xlsx", data_root=self.demo_dir / "Data")
+
+    def remembered_login(self):
+        import workstation
+
+        other = self.second_hub()
+        workstation.remember_hub(self.settings.store, other.root, other.hub_id, "Second")
+        workstation.remember_hub(self.settings.store, self.shared.root, self.shared.hub_id, "Phantom")
+        dialog = self.desktop_app.HubLoginDialog(self.shared, settings=self.settings)
+        return dialog, other
+
+    def combo_paths(self, dialog):
+        combo = dialog.database_combo
+        return [Path(str(combo.itemData(index))) for index in range(combo.count()) if combo.itemData(index)]
+
+    def test_sign_in_lists_remembered_databases_with_current_selected(self) -> None:
+        dialog, other = self.remembered_login()
+        self.assertEqual(self.combo_paths(dialog), [self.shared.root, other.root])
+        self.assertEqual(Path(str(dialog.database_combo.currentData())), self.shared.root)
+        self.assertIsNone(dialog.switch_to)
+
+    def choose_database(self, dialog, folder) -> None:
+        """What picking an entry from the open list does: select, then activate."""
+
+        index = self.combo_paths(dialog).index(folder)
+        dialog.database_combo.setCurrentIndex(index)
+        dialog.database_combo.activated.emit(index)
+
+    def test_choosing_another_database_closes_sign_in_with_switch(self) -> None:
+        dialog, other = self.remembered_login()
+        self.choose_database(dialog, other.root)
+        self.assertEqual(dialog.switch_to, other.root)
+        self.assertNotEqual(dialog.result(), self.desktop_app.QDialog.DialogCode.Accepted)
+        self.assertIsNone(dialog.session)
+        for shared in (self.shared, other):
+            for reader in ("Reader A", "Reader B"):
+                self.assertIsNone(self.hub.read_lock(shared, reader))
+
+    def test_choosing_the_open_database_again_changes_nothing(self) -> None:
+        dialog, _other = self.remembered_login()
+        self.choose_database(dialog, self.shared.root)
+        self.assertIsNone(dialog.switch_to)
+
+    def test_the_wheel_over_the_database_list_does_not_switch(self) -> None:
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+
+        dialog, _other = self.remembered_login()
+        dialog.show()
+        self.app.processEvents()
+        combo = dialog.database_combo
+        centre = QPointF(combo.rect().center())
+        event = QWheelEvent(
+            centre, QPointF(combo.mapToGlobal(combo.rect().center())), QPoint(0, 0), QPoint(0, -120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        self.app.sendEvent(combo, event)
+        self.app.processEvents()
+        self.assertEqual(combo.currentIndex(), 0)
+        self.assertIsNone(dialog.switch_to)
+        dialog.close()
+
+    def test_forget_menu_lists_the_other_databases(self) -> None:
+        dialog, other = self.remembered_login()
+        dialog._fill_database_menu()
+        forget = next(a.menu() for a in dialog.database_menu.actions() if a.menu() is not None)
+        entries = [action.text() for action in forget.actions()]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(str(other.root), entries[0])
+        forget.actions()[0].trigger()
+        self.assertEqual(self.combo_paths(dialog), [self.shared.root])
+        self.assertIsNone(dialog.switch_to)
+
+    def test_adding_a_database_from_sign_in_validates_it(self) -> None:
+        import workstation
+
+        dialog = self.desktop_app.HubLoginDialog(self.shared, settings=self.settings)
+        plain = self.temp / "plain"
+        plain.mkdir()
+        dialog._ask_for_folder = lambda: str(plain)
+        dialog.add_database()
+        self.assertIsNone(dialog.switch_to)
+        self.assertIn("not a shared", dialog.error_label.text())
+        other = self.second_hub()
+        dialog._ask_for_folder = lambda: str(other.root)
+        dialog.add_database()
+        self.assertEqual(dialog.switch_to, other.root)
+        self.assertIn(other.root, [Path(item["path"]) for item in workstation.recent_hubs(self.settings.store)])
+
+    # ------------------------------------------- a database from a folder --
+    def folder_of_cases(self) -> Path:
+        import shutil
+
+        work = self.temp / "testset"
+        shutil.copytree(self.demo_dir / "Data", work / "Data")
+        return work
+
+    def new_database_dialog(self, work: Path):
+        import dataset_builder
+
+        config = self.desktop_app.current_dataset_config()
+        scan = dataset_builder.scan_folder(work, config["sequences"])
+        return self.desktop_app.NewDatabaseDialog(scan, config)
+
+    def test_new_database_dialog_counts_and_creates(self) -> None:
+        work = self.folder_of_cases()
+        dialog = self.new_database_dialog(work)
+        self.assertEqual(dialog.name_edit.text(), "testset")
+        self.assertIn("matches 2 of 2", dialog.match_labels["swi"].text())
+        self.assertIn("2 case(s) ready", dialog.summary_label.text())
+        self.assertIsNone(dialog.workbook_combo)
+
+        dialog.suffix_edits["qsm"].setText("_nothing_like_this.nii.gz")
+        dialog.rescan()
+        self.assertIn("matches 0 of 2", dialog.match_labels["qsm"].text())
+        dialog.create()
+        self.assertIsNone(dialog.created)
+        self.assertFalse(self.hub.is_hub(work))
+
+        dialog.required_boxes["qsm"].setChecked(False)
+        dialog.name_edit.setText("Test set")
+        dialog.create()
+        self.assertIsNotNone(dialog.created)
+        shared = self.hub.Hub.open(work)
+        self.assertEqual(shared.dataset_config["dataset_name"], "Test set")
+        self.assertFalse(shared.dataset_config["sequences"]["qsm"]["required"])
+
+    def test_new_database_dialog_offers_the_workbook_in_the_folder(self) -> None:
+        import shutil
+
+        work = self.folder_of_cases()
+        shutil.copy2(self.demo_dir / "findings.xlsx", work / "findings.xlsx")
+        dialog = self.new_database_dialog(work)
+        self.assertIsNotNone(dialog.workbook_combo)
+        self.assertIn("findings.xlsx", dialog.workbook_combo.currentText())
+        self.assertTrue(dialog.use_workbook_box.isChecked())
+        dialog.create()
+        log = self.hub.read_json(work / "cases.json")
+        self.assertEqual(log["batches"][0]["existing_workbook"], "findings.xlsx")
+        self.assertEqual(log["batches"][0]["case_entries"], [])
+
+    def test_adding_a_folder_of_cases_from_sign_in_creates_and_switches(self) -> None:
+        work = self.folder_of_cases()
+        dialog = self.desktop_app.HubLoginDialog(self.shared, settings=self.settings)
+        dialog._ask_for_folder = lambda: str(work / "Data")
+        original = self.desktop_app.NewDatabaseDialog.exec
+
+        def create_at_once(new_dialog):
+            new_dialog.create()
+            return new_dialog.result()
+
+        self.desktop_app.NewDatabaseDialog.exec = create_at_once
+        self.addCleanup(setattr, self.desktop_app.NewDatabaseDialog, "exec", original)
+        dialog.add_database()
+        self.assertEqual(dialog.switch_to, work)
+        self.assertTrue(self.hub.is_hub(work))
+
+    def test_cancelling_the_new_database_changes_nothing(self) -> None:
+        work = self.folder_of_cases()
+        picker = self.desktop_app.DatabasePicker(self.settings)
+        picker._ask_for_folder = lambda: str(work)
+        original = self.desktop_app.NewDatabaseDialog.exec
+        self.desktop_app.NewDatabaseDialog.exec = lambda _dialog: self.desktop_app.QDialog.DialogCode.Rejected
+        self.addCleanup(setattr, self.desktop_app.NewDatabaseDialog, "exec", original)
+        picker._add_folder()
+        self.assertIsNone(picker.chosen)
+        self.assertFalse(self.hub.is_hub(work))
+        self.assertFalse((work / "cases.json").exists())
+
+    def folder_hub(self):
+        import dataset_builder
+
+        work = self.folder_of_cases()
+        config = self.desktop_app.current_dataset_config()
+        shared = dataset_builder.create_database(
+            dataset_builder.scan_folder(work, config["sequences"]), config,
+            existing_workbook=None, created_by="setup",
+        )
+        for name in ("Reader A", "Reader B"):
+            self.hub.create_reader(shared, name, "pw-1234")
+        return shared
+
+    def answer_new_cases(self, answer: bool) -> list:
+        asked: list = []
+        original = self.desktop_app._ask_about_new_cases
+        self.desktop_app._ask_about_new_cases = lambda parent, cases, *, declined: asked.append(list(cases)) or answer
+        self.addCleanup(setattr, self.desktop_app, "_ask_about_new_cases", original)
+        return asked
+
+    def add_case_folder(self, shared, name: str = "SUBJ0003") -> None:
+        import shutil
+
+        shutil.copytree(shared.data_root / "SUBJ0001", shared.data_root / name)
+
+    def test_new_case_folders_are_offered_and_added_for_everyone(self) -> None:
+        shared = self.folder_hub()
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-a")
+        a = self.hub.prepare_workspace(shared, "Reader A")
+        self.add_case_folder(shared)
+        asked = self.answer_new_cases(True)
+        added = self.desktop_app.offer_new_cases(None, shared, a, "Reader A")
+        self.assertEqual((added, asked), (1, [["SUBJ0003"]]))
+        cases = [item["case_id"] for item in self.review_store.list_cases(a.work_db, "Reader A", 1)]
+        self.assertIn("SUBJ0003", cases)
+        self.assertEqual(self.hub.read_json(shared.root / "cases.json")["batches"][-1]["by"], "Reader A")
+
+        # Reader B, signing in on another PC for the first time, has it straight away.
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-b")
+        b = self.hub.prepare_workspace(shared, "Reader B")
+        self.assertIn("SUBJ0003", [item["case_id"] for item in self.review_store.list_cases(b.work_db, "Reader B", 1)])
+
+    def test_a_copy_from_before_the_addition_takes_it_without_asking(self) -> None:
+        import dataset_builder
+
+        shared = self.folder_hub()
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-b")
+        self.hub.prepare_workspace(shared, "Reader B")
+        self.add_case_folder(shared)
+        dataset_builder.add_cases(shared, ["SUBJ0003"], by="Reader A")
+        b = self.hub.prepare_workspace(shared, "Reader B")
+        self.assertTrue(b.report["source_changed"])
+        self.assertTrue(self.desktop_app.take_case_additions(shared, b))
+        self.assertFalse(b.report["source_changed"])
+        self.assertIn("SUBJ0003", [item["case_id"] for item in self.review_store.list_cases(b.work_db, "Reader B", 1)])
+
+    def test_a_hand_edited_workbook_still_asks(self) -> None:
+        shared = self.folder_hub()
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-b")
+        self.hub.prepare_workspace(shared, "Reader B")
+        from openpyxl import load_workbook
+
+        book = load_workbook(shared.workbook)
+        sheet = book.active
+        sheet.cell(row=2, column=sheet.max_column).value = "edited by hand"
+        book.save(shared.workbook)
+        b = self.hub.prepare_workspace(shared, "Reader B")
+        self.assertTrue(b.report["source_changed"])
+        self.assertFalse(self.desktop_app.take_case_additions(shared, b))
+        self.assertTrue(b.report["source_changed"])
+
+    def test_not_now_is_recorded_and_not_asked_again(self) -> None:
+        shared = self.folder_hub()
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-a")
+        a = self.hub.prepare_workspace(shared, "Reader A")
+        self.add_case_folder(shared)
+        asked = self.answer_new_cases(False)
+        self.assertEqual(self.desktop_app.offer_new_cases(None, shared, a, "Reader A"), 0)
+        self.assertEqual(self.hub.read_json(shared.root / "cases.json")["batches"][-1]["kind"], "declined")
+        self.assertEqual(self.desktop_app.offer_new_cases(None, shared, a, "Reader A"), 0)
+        self.assertEqual(len(asked), 1)
+        # Switch… -> Add new cases… offers it again.
+        self.desktop_app._ask_about_new_cases = lambda parent, cases, *, declined: asked.append(list(cases)) or True
+        self.assertEqual(self.desktop_app.offer_new_cases(None, shared, a, "Reader A", ask_declined=True), 1)
+        self.assertEqual(asked[-1], ["SUBJ0003"])
+
+    def test_adding_cases_does_not_answer_the_workbook_changed_question(self) -> None:
+        shared = self.folder_hub()
+        os.environ["MICROBLEED_LOCAL_ROOT"] = str(self.temp / "pc-a")
+        a = self.hub.prepare_workspace(shared, "Reader A")
+        a.report = {**a.report, "source_changed": True}  # somebody also edited findings by hand
+        self.add_case_folder(shared)
+        self.answer_new_cases(True)
+        self.assertEqual(self.desktop_app.offer_new_cases(None, shared, a, "Reader A"), 1)
+        self.assertNotIn("SUBJ0003", [item["case_id"] for item in self.review_store.list_cases(a.work_db, "Reader A", 1)])
+        self.assertTrue(a.report["source_changed"])
+
+    def test_a_shared_folder_without_a_case_log_is_never_asked_about(self) -> None:
+        asked = self.answer_new_cases(True)
+        ws = self.workspace("Reader A", "pc-a")
+        self.assertEqual(self.desktop_app.offer_new_cases(None, self.shared, ws, "Reader A"), 0)
+        self.assertEqual(asked, [])
+
+    def test_switch_offers_add_new_cases_only_where_cases_are_managed(self) -> None:
+        window, _ws = self.open_window("Reader B")
+        offered = []
+        window._ask_switch_kind = lambda choices: offered.append(list(choices)) or None
+        window.switch_session()
+        self.assertNotIn("cases", offered[-1])
+
+    def test_a_case_entry_reads_as_the_whole_scan(self) -> None:
+        self.shared = self.folder_hub()
+        window, _ws = self.open_window("Reader B")
+        self.assertTrue(window.targets[0]["is_case_entry"])
+        self.assertTrue(window.target_list.item(0).text().startswith("Whole scan"))
+        self.assertIn("not read yet", window.target_list.item(0).text())
+        self.assertIn("0 findings", window.case_title.text())
+        self.assertIn("no findings yet", window.case_list.item(0).text())
+        self.assertIn("not read yet", window.case_list.item(0).text())
+
+        case_id = window.current_case_id
+        window._verdict = 0
+        window._review_dirty = True
+        self.assertTrue(window.save_current_review())
+        window._reload_case_list()
+        row = next(i for i in range(window.case_list.count()) if window.case_list.item(i).data(256) == case_id)
+        self.assertIn("read", window.case_list.item(row).text())
+        self.assertNotIn("not read", window.case_list.item(row).text())
+        window.load_case(case_id, force=True)
+        self.assertTrue(window.target_list.item(0).text().endswith(" read"))
+        self.assertNotIn("not read", window.target_list.item(0).text())
+
+    def test_a_case_entry_has_no_marker_and_no_slices_away_hint(self) -> None:
+        self.shared = self.folder_hub()
+        window, _ws = self.open_window("Reader B")
+        self.assertTrue(window.selected_target["is_case_entry"])
+        # The case still opens on the centre of the scan...
+        self.assertIsNotNone(window.target_ras)
+        # ...but nothing marks it as if a lesion were there.
+        self.assertIsNone(window.marker_ras)
+        for panel in window.view_panels.values():
+            self.assertIsNone(panel.canvas._marker_voxel)
+            self.assertTrue(panel.canvas.marker_in_bounds)
+        window.return_to_finding()
+        self.assertIsNone(window.marker_ras)
+        # A case entry is not drawn as a neighbour of the other findings either.
+        window.selected_target = None
+        self.assertEqual(window._neighbour_voxels(window.volumes[window.current_modality]), [])
+
+    def test_an_ordinary_finding_keeps_its_marker(self) -> None:
+        window, _ws = self.open_window("Reader B")
+        self.assertFalse(window.selected_target.get("is_case_entry"))
+        self.assertIsNotNone(window.marker_ras)
+
+    def test_filters_for_extra_sequences_follow_the_reader_setup(self) -> None:
+        import workstation
+
+        window, _ws = self.open_window("Reader B")
+        for checkbox in window.extra_filter_cbs.values():
+            self.assertFalse(window._filter_actions[checkbox].isVisible())
+        window.close()
+
+        self.add_extra_files()
+        cases = sorted(folder.name for folder in Path(self.shared.data_root).iterdir())
+        lacking = cases[0]
+        next(Path(self.shared.data_root, lacking).glob("*_T1_MPRAGE.nii.gz")).unlink()
+        self.configure_extras([workstation.MPRAGE_PRESET, {"label": "FLAIR", "suffix": "_FLAIR.nii.gz"}])
+        window, _ws = self.open_window("Reader B")
+        first, second = (window.extra_filter_cbs[key] for key in workstation.EXTRA_KEYS)
+        self.assertEqual(first.text(), "Has MPRAGE")
+        self.assertEqual(second.text(), "Has FLAIR")
+        self.assertTrue(window._filter_actions[first].isVisible())
+        everyone = {str(item["case_id"]) for item in window.visible_cases}
+        self.assertIn(lacking, everyone)
+        already_on = sum(checkbox.isChecked() for checkbox in window.filter_checkboxes)
+
+        first.setChecked(True)
+        shown = {str(item["case_id"]) for item in window.visible_cases}
+        self.assertEqual(shown, everyone - {lacking})
+        self.assertEqual(window.filter_btn.text(), f"Filters · {already_on + 1}")
+        second.setChecked(True)
+        self.assertEqual(window.visible_cases, [])
+
+        # Taking the extra sequences away switches their filters off too.
+        workstation.save_extras(self.settings.store, workstation.hub_key(self.shared.hub_id), [])
+        self.desktop_app.apply_extra_sequences([])
+        window.rebuild_sequence_controls()
+        self.assertFalse(first.isChecked())
+        self.assertFalse(window._filter_actions[first].isVisible())
+        self.assertEqual({str(item["case_id"]) for item in window.visible_cases}, everyone)
+
+    def test_switch_offers_add_new_cases_where_cases_are_managed(self) -> None:
+        self.shared = self.folder_hub()
+        window, _ws = self.open_window("Reader B")
+        offered = []
+        window._ask_switch_kind = lambda choices: offered.append(list(choices)) or None
+        window.switch_session()
+        self.assertIn("cases", offered[-1])
+
+    def test_forget_removes_an_entry_but_not_the_open_one(self) -> None:
+        import workstation
+
+        dialog, other = self.remembered_login()
+        dialog.forget_database()
+        self.assertIn("open", dialog.error_label.text())
+        self.assertIn(self.shared.root, self.combo_paths(dialog))
+        dialog.forget_database(other.root)
+        self.assertEqual(self.combo_paths(dialog), [self.shared.root])
+        self.assertNotIn(other.root, [Path(item["path"]) for item in workstation.recent_hubs(self.settings.store)])
+
+    def test_another_database_from_the_window_signs_out_cleanly(self) -> None:
+        window, _ws = self.open_window("Reader B")
+        offered = []
+        window._ask_switch_kind = lambda choices: offered.append(list(choices)) or "database"
+
+        window.switch_session()
+        self.app.processEvents()
+
+        self.assertIn("database", offered[0])
+        self.assertTrue(window.sign_in_again)
+        self.assertTrue(window.switch_database_requested)
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(self.hub.read_lock(self.shared, "Reader B"))
+
+    # ------------------------------------------------ review follow-ups --
+    def test_viewing_an_extra_writes_nothing_about_it_to_the_reader_tables(self) -> None:
+        import workstation
+
+        self.add_extra_files(other_grid=True)
+        self.configure_extras([workstation.MPRAGE_PRESET])
+        window, ws = self.open_window("Reader B")
+        window.set_modality("extra1")
+        window._save_session_state()
+        self.assertTrue(self._wait_for(lambda: window._writer.pending() == 0))
+        self._wait_for(lambda: False, timeout_ms=300)
+        connection = self.review_store.connect(ws.work_db)
+        try:
+            sessions = connection.execute(
+                "SELECT last_modality, last_axial, last_coronal, last_sagittal FROM reader_sessions"
+            ).fetchall()
+            logged = [row[0] or "" for row in connection.execute("SELECT details_json FROM operation_log")]
+        finally:
+            connection.close()
+        self.assertTrue(sessions)
+        for row in sessions:
+            self.assertNotIn("extra", str(row["last_modality"] or ""))
+        self.assertEqual(
+            [(row["last_axial"], row["last_coronal"], row["last_sagittal"]) for row in sessions
+             if row["last_modality"] == "swi"][-1:],
+            [(None, None, None)],
+        )
+        for details in logged:
+            self.assertNotIn("extra", details)
+
+    def test_switching_single_database_brings_that_databases_extras(self) -> None:
+        import workstation
+
+        self.add_extra_files()
+        self.addCleanup(self.desktop_app.apply_extra_sequences, [])
+        self.review_store.set_write_guard("Reader B")
+        dbs = []
+        for name in ("a.sqlite", "b.sqlite"):
+            db = self.temp / name
+            self.review_store.initialize_store(self.demo_dir / "findings.xlsx", self.shared.data_root, db)
+            dbs.append(db)
+        workstation.save_extras(self.settings.store, workstation.database_key(dbs[0]), [workstation.MPRAGE_PRESET])
+        session = self.review_store.start_new_session(dbs[0], "Reader B")
+        window = self.desktop_app.MicrobleedViewer(
+            dbs[0], self.shared.data_root, session, settings=self.settings,
+            dataset=self.desktop_app.Dataset.create(self.demo_dir / "findings.xlsx", self.shared.data_root, dbs[0]),
+        )
+        self.windows.append(window)
+        window.show()
+        self.assertTrue(self._wait_for(lambda: window.volumes.get(window.current_modality) is not None))
+        self.assertIsNotNone(window.modality_segments.button("extra1"))
+
+        other = self.desktop_app.Dataset.create(self.demo_dir / "findings.xlsx", self.shared.data_root, dbs[1])
+        self.assertTrue(window.switch_dataset(other, self.review_store.start_new_session(dbs[1], "Reader B")))
+        self.assertIsNone(window.modality_segments.button("extra1"))
+
+    def test_sign_in_starts_on_the_reader_and_a_keystroke_cannot_switch_database(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        dialog, other = self.remembered_login()
+        dialog.show()
+        self.app.processEvents()
+        self.assertIsNot(self.app.focusWidget(), dialog.database_combo)
+        dialog.database_combo.setFocus()
+        QTest.keyClick(dialog.database_combo, Qt.Key.Key_Down)
+        self.app.processEvents()
+        self.assertIsNone(dialog.switch_to)
+        self.assertTrue(dialog.isVisible())
+        dialog.close()
+
+    def test_forget_the_selected_entry_from_the_sign_in(self) -> None:
+        import workstation
+
+        dialog, other = self.remembered_login()
+        dialog.database_combo.setCurrentIndex(self.combo_paths(dialog).index(other.root))
+        self.assertIsNone(dialog.switch_to)
+        dialog.forget_database()
+        self.assertEqual(self.combo_paths(dialog), [self.shared.root])
+        self.assertNotIn(other.root, [Path(item["path"]) for item in workstation.recent_hubs(self.settings.store)])
+
+    def test_a_new_default_key_never_steals_a_readers_own_binding(self) -> None:
+        self.assertEqual(self.settings.shortcut("sequence_4"), "4")
+        self.settings.store.setValue("shortcuts/fit_views", "4")
+        self.assertEqual(self.settings.shortcut("sequence_4"), "")
+        self.assertEqual(self.settings.shortcut("fit_views"), "4")
+        self.assertEqual(self.settings.shortcut("sequence_5"), "5")
+
     def test_a_read_only_window_can_only_sign_in(self) -> None:
         window, _ws = self.open_window(None)
         offered = []
         window._ask_switch_kind = lambda choices: offered.append(list(choices)) or None
         window.switch_session()
-        self.assertEqual(offered, [["reader"]])
+        self.assertEqual(offered, [["reader", "database"]])
 
     # ------------------------------------------------ where a round resumes --
     def _resumed_window(self, slices: dict[str, int]):

@@ -1,6 +1,7 @@
 """Set up and look after a shared review folder (a "hub") on the lab NAS.
 
     python tools/hub_admin.py init <hub> --from-db review.sqlite --workbook findings.xlsx --data-root Data
+    python tools/hub_admin.py init <folder> [--name N] [--use-workbook X.xlsx | --from-scratch]
     python tools/hub_admin.py list <hub>
     python tools/hub_admin.py check <hub>
     python tools/hub_admin.py reset-password <hub> "Reader Name"
@@ -13,6 +14,12 @@ reader sets one the first time they open the viewer.  The MRI folder is not
 copied -- that is tens of gigabytes and a job for Explorer or robocopy -- but
 it is checked, and the hub records where it is.  The source database is only
 read.
+
+``init <folder>`` without ``--from-db`` makes a hub from a folder of cases
+(``<folder>/Data/<case>/``): a workbook with one case entry per case that has
+no findings (taking the findings of a workbook already in the folder, unless
+``--from-scratch``), ``cases.json``, and ``hub.json`` -- what the viewer does
+when a reader picks such a folder.  ``list`` shows ``cases.json`` too.
 
 ``reset-password`` is for a reader who forgot theirs: their work is untouched
 and they choose a new one at their next login.
@@ -31,6 +38,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+import dataset_builder  # noqa: E402
 import dataset_config  # noqa: E402
 import hub  # noqa: E402
 import review_store  # noqa: E402
@@ -75,9 +83,56 @@ def shareable_config(path: Path | None) -> dict:
     return config
 
 
+def init_from_folder(args: argparse.Namespace) -> int:
+    """A hub made from a folder of cases: <work>/Data/<case>/<files>."""
+
+    config = shareable_config(Path(args.config) if args.config else None)
+    try:
+        scan = dataset_builder.scan_folder(args.hub, config["sequences"])
+    except hub.HubError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if hub.is_hub(scan.work):
+        print(f"{scan.work} is already a shared review folder; nothing was changed.", file=sys.stderr)
+        return 2
+    config["dataset_name"] = args.name or config.get("dataset_name") or scan.work.name
+    existing = None
+    if args.use_workbook:
+        existing = Path(args.use_workbook)
+    elif not args.from_scratch:
+        found = dataset_builder.find_workbooks(scan.work, config)
+        if len(found) == 1:
+            existing = found[0]["path"]
+            print(f"  using the findings of {existing.name} ({found[0]['findings']} findings)")
+        elif found:
+            names = ", ".join(item["path"].name for item in found)
+            print(f"Several workbooks could be used ({names}): pick one with --use-workbook, "
+                  "or pass --from-scratch.", file=sys.stderr)
+            return 2
+    try:
+        shared = dataset_builder.create_database(scan, config, existing_workbook=existing)
+    except (hub.HubError, OSError) as exc:
+        print(f"Nothing was created: {exc}", file=sys.stderr)
+        return 2
+    print(f"Shared folder ready at {shared.root}: {len(scan.cases)} cases, workbook {shared.workbook.name}.")
+    for case, missing in sorted(scan.skipped.items()):
+        print(f"  skipped {case}: no {', '.join(missing)}")
+    print("Each reader creates their own name with New reader... at the first sign-in.")
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if not args.from_db:
+        if args.workbook or args.data_root:
+            print("--workbook and --data-root go with --from-db; without it, point init at a folder "
+                  "that holds a Data folder of cases.", file=sys.stderr)
+            return 2
+        return init_from_folder(args)
     root = Path(args.hub)
     source_db = Path(args.from_db)
+    if not args.workbook or not args.data_root:
+        print("--from-db needs --workbook and --data-root too.", file=sys.stderr)
+        return 2
     workbook = Path(args.workbook)
     data_root = Path(args.data_root)
     for label, path, check in (
@@ -169,6 +224,20 @@ def cmd_list(args: argparse.Namespace) -> int:
             f"published {state.get('published_at', 'never')}"
             f"{'' if entry['has_password'] else '  (no password yet)'}{in_use}"
         )
+    try:
+        log = dataset_builder.read_case_log(shared.root)
+    except hub.HubError as exc:
+        print(f"  cases: {exc}")
+        return 0
+    if log is not None:
+        print("  cases:")
+        for batch in log["batches"]:
+            if not isinstance(batch, dict):
+                continue
+            cases = [str(case) for case in batch.get("cases") or []]
+            shown = ", ".join(cases[:12]) + (f" ... (+{len(cases) - 12})" if len(cases) > 12 else "")
+            print(f"    {batch.get('batch')}. {str(batch.get('kind')):<8} {batch.get('at')}  by {batch.get('by')} "
+                  f"on {batch.get('machine')}: {len(cases)} -- {shown}")
     return 0
 
 
@@ -249,12 +318,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    init = commands.add_parser("init", help="make a shared folder from an existing study")
-    init.add_argument("hub")
-    init.add_argument("--from-db", required=True, help="the existing review database (only read)")
-    init.add_argument("--workbook", required=True, help="the findings workbook (copied into the hub)")
-    init.add_argument("--data-root", required=True, help="the MRI folder every PC will read")
+    init = commands.add_parser("init", help="make a shared folder from an existing study or a folder of cases")
+    init.add_argument("hub", help="the shared folder; without --from-db, a folder holding Data/<case>/")
+    init.add_argument("--from-db", help="the existing review database (only read)")
+    init.add_argument("--workbook", help="with --from-db: the findings workbook (copied into the hub)")
+    init.add_argument("--data-root", help="with --from-db: the MRI folder every PC will read")
     init.add_argument("--config", help="config.json describing the dataset (default: the viewer's)")
+    init.add_argument("--name", help="folder of cases: the database's name (default: the folder's)")
+    init.add_argument("--use-workbook", help="folder of cases: take the findings of this workbook")
+    init.add_argument("--from-scratch", action="store_true", help="folder of cases: ignore any workbook there")
     init.set_defaults(run=cmd_init)
 
     listing = commands.add_parser("list", help="readers, revisions and who has them open")

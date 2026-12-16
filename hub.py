@@ -755,7 +755,14 @@ def export_all(hub: Hub, out_path: Path, *, keep_database: Path | None = None) -
             cache = scratch / f"{entry['folder']}.sqlite"
             atomic_copy(snapshot, cache)
             import_reader_snapshot(combined, cache)
-        report = export_reviews(combined, Path(out_path))
+        # Imported here: dataset_builder builds on this module.
+        import dataset_builder
+
+        try:
+            cases = dataset_builder.case_info(dataset_builder.read_case_log(hub.root))
+        except HubError:
+            cases = {}  # a broken case log costs those columns, not the export
+        report = export_reviews(combined, Path(out_path), case_info=cases)
         if keep_database is not None:
             source = connect(combined)
             target = sqlite3.connect(str(keep_database))

@@ -2522,5 +2522,106 @@ class CloudFileTests(unittest.TestCase):
         self.assertEqual(imaging.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0x400000)
 
 
+class _FakeStore:
+    """The part of QSettings the workstation records use."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, object] = {}
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def setValue(self, key, value) -> None:
+        self.values[key] = value
+
+    def sync(self) -> None:
+        pass
+
+
+class WorkstationTests(unittest.TestCase):
+    FIXED = {
+        "swi": {"label": "SWI", "suffix": "_GRE4_SWI_AffineRestored.nii.gz"},
+        "qsm": {"label": "QSM", "suffix": "_chi_nSFCR+0_Avg_AffineRestored.nii.gz"},
+        "mip": {"label": "SWI MIP", "suffix": "_GRE4_SWI_axiMIP2_AffineRestored.nii.gz"},
+    }
+
+    def setUp(self) -> None:
+        import workstation
+
+        self.ws = workstation
+        self.store = _FakeStore()
+        self.temp = Path(tempfile.mkdtemp(prefix="microbleed_ws_"))
+        self.addCleanup(__import__("shutil").rmtree, self.temp, True)
+
+    def test_mprage_preset_validates_and_third_extra_is_refused(self) -> None:
+        ws = self.ws
+        self.assertEqual(ws.MPRAGE_PRESET, {"label": "MPRAGE", "suffix": "MPRAGE.nii.gz"})
+        self.assertEqual(ws.validate_extras([ws.MPRAGE_PRESET], self.FIXED), [ws.MPRAGE_PRESET])
+        three = [ws.MPRAGE_PRESET, {"label": "FLAIR", "suffix": "FLAIR.nii.gz"},
+                 {"label": "T2", "suffix": "T2.nii.gz"}]
+        with self.assertRaises(ws.ExtraSequenceError):
+            ws.validate_extras(three, self.FIXED)
+
+    def test_extra_label_or_suffix_clashing_with_fixed_is_refused(self) -> None:
+        ws = self.ws
+        for bad in (
+            [{"label": "swi", "suffix": "X.nii.gz"}],
+            [{"label": "T1", "suffix": "_GRE4_SWI_AffineRestored.nii.gz"}],
+            [{"label": "", "suffix": "X.nii.gz"}],
+            [{"label": "T1", "suffix": "  "}],
+            [{"label": "T1", "suffix": "A.nii.gz"}, {"label": "t1", "suffix": "B.nii.gz"}],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ws.ExtraSequenceError):
+                ws.validate_extras(bad, self.FIXED)
+
+    def test_find_extra_file_is_case_insensitive_and_picks_first_sorted(self) -> None:
+        for name in ("b_mprage.nii.gz", "a_MPRAGE.nii.gz", "c_swi.nii.gz"):
+            (self.temp / name).write_bytes(b"")
+        found = self.ws.find_extra_file(self.temp, "MPRAGE.nii.gz")
+        self.assertEqual(found, self.temp / "a_MPRAGE.nii.gz")
+        self.assertIsNone(self.ws.find_extra_file(self.temp, "FLAIR.nii.gz"))
+        self.assertIsNone(self.ws.find_extra_file(self.temp / "absent", "MPRAGE.nii.gz"))
+
+    def test_extras_are_kept_per_database(self) -> None:
+        ws = self.ws
+        a, b = ws.hub_key("A"), ws.hub_key("B")
+        ws.save_extras(self.store, a, [ws.MPRAGE_PRESET])
+        self.assertEqual(ws.load_extras(self.store, a), [ws.MPRAGE_PRESET])
+        self.assertEqual(ws.load_extras(self.store, b), [])
+        self.store.setValue(f"extra_sequences/{b}", "{not json")
+        self.assertEqual(ws.load_extras(self.store, b), [])
+        self.assertNotEqual(ws.database_key(self.temp / "x.sqlite"), ws.database_key(self.temp / "y.sqlite"))
+        self.assertTrue(ws.database_key(self.temp / "x.sqlite").startswith("db:"))
+
+    def test_recent_hubs_dedupe_cap_and_current(self) -> None:
+        ws = self.ws
+        for index in range(13):
+            ws.remember_hub(self.store, self.temp / f"hub{index}", f"id{index}", f"Hub {index}")
+        recent = ws.recent_hubs(self.store)
+        self.assertEqual(len(recent), 12)
+        self.assertEqual(recent[0]["hub_id"], "id12")
+        self.assertEqual(ws.current_hub(self.store), self.temp / "hub12")
+        ws.remember_hub(self.store, self.temp / "moved", "id5", "Hub 5")
+        recent = ws.recent_hubs(self.store)
+        self.assertEqual(recent[0]["hub_id"], "id5")
+        self.assertEqual(Path(recent[0]["path"]), self.temp / "moved")
+        self.assertEqual(sum(1 for item in recent if item["hub_id"] == "id5"), 1)
+        ws.forget_hub(self.store, self.temp / "moved")
+        self.assertIsNone(ws.current_hub(self.store))
+        self.assertNotIn("id5", [item["hub_id"] for item in ws.recent_hubs(self.store)])
+
+    def test_config_hub_is_adopted_without_stealing_current(self) -> None:
+        ws = self.ws
+        ws.adopt_config_hub(self.store, self.temp / "old")
+        self.assertEqual(ws.current_hub(self.store), self.temp / "old")
+        ws.remember_hub(self.store, self.temp / "new", "idnew", "New")
+        ws.adopt_config_hub(self.store, self.temp / "old")
+        self.assertEqual(ws.current_hub(self.store), self.temp / "new")
+        paths = [Path(item["path"]) for item in ws.recent_hubs(self.store)]
+        self.assertEqual(paths.count(self.temp / "old"), 1)
+        ws.adopt_config_hub(self.store, None)
+        self.assertEqual(len(ws.recent_hubs(self.store)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

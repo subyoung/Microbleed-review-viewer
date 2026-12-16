@@ -880,6 +880,49 @@ class AdminToolTests(StoreFixture):
         self.assertTrue(out.is_file())
         self.assertIn("2 readers", self.output)
 
+    def folder_of_cases(self) -> Path:
+        import nibabel as nib
+        import numpy as np
+
+        import dataset_config
+
+        work = self.temp / "testset"
+        image = nib.Nifti1Image(np.zeros((3, 3, 3), dtype=np.float32), np.eye(4))
+        for case in ("C1", "C2"):
+            folder = work / "data" / case
+            folder.mkdir(parents=True)
+            for entry in dataset_config.DEFAULTS["sequences"].values():
+                nib.save(image, str(folder / f"{case}{entry['suffix']}"))
+        return work
+
+    def test_init_makes_a_hub_from_a_folder_of_cases(self) -> None:
+        work = self.folder_of_cases()
+        code = self.run_tool("init", str(work), "--name", "Test set", "--config", str(self.temp / "none.json"))
+        self.assertEqual(code, 0, self.output)
+        shared = hub.Hub.open(work)
+        self.assertEqual(shared.dataset_config["dataset_name"], "Test set")
+        self.assertEqual(shared.info["data_root"], "data")
+        self.assertIn("2 cases", self.output)
+        self.assertEqual(self.run_tool("list", str(work)), 0, self.output)
+        self.assertIn("initial", self.output)
+        self.assertIn("C1, C2", self.output)
+
+    def test_init_from_a_folder_can_take_the_findings_of_a_workbook(self) -> None:
+        work = self.folder_of_cases()
+        shutil.copy2(EXAMPLE_WORKBOOK, work / "mine.xlsx")
+        code = self.run_tool("init", str(work), "--config", str(self.temp / "none.json"))
+        self.assertEqual(code, 0, self.output)
+        self.assertIn("mine.xlsx", self.output)
+        log = hub.read_json(work / "cases.json")
+        self.assertEqual(log["batches"][0]["existing_workbook"], "mine.xlsx")
+
+        other = self.temp / "other"
+        shutil.copytree(work / "data", other / "data")
+        shutil.copy2(EXAMPLE_WORKBOOK, other / "mine.xlsx")
+        code = self.run_tool("init", str(other), "--from-scratch", "--config", str(self.temp / "none.json"))
+        self.assertEqual(code, 0, self.output)
+        self.assertNotIn("existing_workbook", hub.read_json(other / "cases.json")["batches"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

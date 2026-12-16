@@ -887,6 +887,22 @@ def distance_mm(first: Iterable[float] | None, second: Iterable[float] | None) -
     return float(sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5)
 
 
+# A workbook row that stands for the whole scan rather than a finding: how a
+# case with no findings gets into the list, and where the reader says "read"
+# (dataset_builder writes them; the test-set read of Nov 2026 did by hand).
+CASE_ENTRY_MARK = "case entry"
+
+
+def is_case_entry(row: Any) -> bool:
+    try:
+        value = row["source_readers"]
+    except (KeyError, IndexError, TypeError):
+        return False
+    # The same characters and the same (ASCII) lower-casing as the SQL in
+    # list_cases, so the case list and the findings list always agree.
+    return str(value or "").strip(" \t\n\r").lower() == CASE_ENTRY_MARK
+
+
 def _case_file_status(row: sqlite3.Row | dict[str, Any]) -> str:
     if not row["folder_exists"]:
         return "missing_folder"
@@ -909,10 +925,13 @@ def list_cases(db_path: Path, reader_id: str, review_round: int) -> list[dict[st
             -- columns stay source-only, so the workbook filters keep meaning
             -- what they say.
             WITH findings AS (
-                SELECT case_id, target_id, source_verify, source_need_adjudicate, 1 AS is_source
+                SELECT case_id, target_id, source_verify, source_need_adjudicate, 1 AS is_source,
+                       -- The same test as is_case_entry, character for character.
+                       CASE WHEN LOWER(TRIM(source_readers, char(32, 9, 10, 13))) = 'case entry'
+                            THEN 1 ELSE 0 END AS is_entry
                 FROM source_microbleeds
                 UNION ALL
-                SELECT case_id, target_id, NULL, NULL, 0 FROM manual_annotations
+                SELECT case_id, target_id, NULL, NULL, 0, 0 FROM manual_annotations
             ),
             -- One row per finding that at least two readers decided
             -- differently, whichever rounds they used.
@@ -927,6 +946,11 @@ def list_cases(db_path: Path, reader_id: str, review_round: int) -> list[dict[st
                 c.*,
                 COUNT(f.target_id) AS finding_count,
                 COALESCE(SUM(f.is_source), 0) AS source_count,
+                -- Rows that stand for the whole scan (see is_case_entry).  They
+                -- stay in finding_count, so the reviewed/in-progress rule is the
+                -- one older viewers use; the case list only leaves them out of
+                -- the number it shows.
+                COALESCE(SUM(f.is_entry), 0) AS case_entry_count,
                 COALESCE(SUM(CASE WHEN r.review_id IS NOT NULL
                     AND (r.verify IS NOT NULL OR NULLIF(TRIM(r.comment), '') IS NOT NULL)
                     THEN 1 ELSE 0 END), 0) AS reviewed_count,
@@ -961,6 +985,7 @@ def list_cases(db_path: Path, reader_id: str, review_round: int) -> list[dict[st
             item = dict(row)
             item["source_count"] = int(item["source_count"] or 0)
             item["finding_count"] = int(item["finding_count"] or 0)
+            item["case_entry_count"] = int(item["case_entry_count"] or 0)
             item["reviewed_count"] = int(item["reviewed_count"] or 0)
             item["reader_verified_count"] = int(item["reader_verified_count"] or 0)
             item["reader_not_verified_count"] = int(item["reader_not_verified_count"] or 0)
@@ -1133,23 +1158,29 @@ def list_targets(
             return item
 
         targets: list[dict[str, Any]] = []
+        entries: list[dict[str, Any]] = []
         for row in source_rows:
             item = dict(row)
+            entry = is_case_entry(item)
             item.update(
                 {
                     "origin": "Source",
-                    "label": f"Source #{item['source_row']}",
+                    "label": "Whole scan" if entry else f"Source #{item['source_row']}",
+                    "is_case_entry": entry,
                     "manual_id": None,
                     "manual_note": None,
                 }
             )
-            targets.append(finalise(item))
+            (entries if entry else targets).append(finalise(item))
+        # The whole scan first: it is where reading a case starts and ends.
+        targets[:0] = entries
         for row in manual_rows:
             item = dict(row)
             item.update(
                 {
                     "origin": "Manual",
                     "label": f"Manual #{item['manual_id'][:8]}",
+                    "is_case_entry": False,
                     "target_id": item["target_id"],
                     "source_row": None,
                     "atlasregion": item.get("atlasregion"),
@@ -2121,11 +2152,26 @@ def collect_agreement_rows(db_path: Path) -> list[dict[str, Any]]:
     return results
 
 
-def export_reviews(db_path: Path, out_path: Path) -> dict[str, Any]:
-    """Write the review results to .xlsx (three sheets) or .csv (plus a sidecar)."""
+CASE_EXPORT_COLUMNS = ["is_case_entry", "case_batch", "case_added_at", "case_added_by"]
+
+
+def export_reviews(
+    db_path: Path,
+    out_path: Path,
+    *,
+    case_info: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Write the review results to .xlsx (three sheets) or .csv (plus a sidecar).
+
+    ``case_info`` is the shared folder's case log (dataset_builder.case_info):
+    which batch brought each case in, when and by whom.
+    """
 
     out_path = Path(out_path)
     readers, findings, long_rows = collect_export_rows(Path(db_path))
+    for finding in findings:
+        finding["is_case_entry"] = "yes" if is_case_entry(finding) else None
+        finding.update((case_info or {}).get(str(finding["case_id"]), {}))
     roi_rows = collect_segmentation_rows(Path(db_path))
     agreement_rows = collect_agreement_rows(Path(db_path))
     base_columns = [
@@ -2173,7 +2219,8 @@ def export_reviews(db_path: Path, out_path: Path) -> dict[str, Any]:
         "readers_who_segmented_it",
         "agreement",
     ]
-    columns = base_columns + reader_columns + summary_columns
+    # Last, so every column an analysis script already reads keeps its place.
+    columns = base_columns + reader_columns + summary_columns + CASE_EXPORT_COLUMNS
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".csv":

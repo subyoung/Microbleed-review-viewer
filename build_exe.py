@@ -61,6 +61,10 @@ def build(clean: bool) -> Path:
         "dataset_config",
         "--hidden-import",
         "config",
+        "--hidden-import",
+        "workstation",
+        "--hidden-import",
+        "dataset_builder",
         # Qt modules the viewer never touches; leaving them out halves the
         # download.  Anything actually needed is pulled in by the imports.
         *[

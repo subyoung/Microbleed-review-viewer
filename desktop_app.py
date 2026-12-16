@@ -98,6 +98,7 @@ try:  # Keep the import error useful when somebody launches before installing.
         QTabWidget,
         QTextBrowser,
         QTextEdit,
+        QToolButton,
         QVBoxLayout,
         QWidget,
         QWidgetAction,
@@ -119,6 +120,8 @@ try:
         icon_file,
     )
     import dataset_config
+    import dataset_builder
+    import workstation
     import external_results
     from external_results import ExternalResult
     from imaging import (
@@ -216,22 +219,90 @@ def orientation_summary(preset: str) -> str:
 
     entry = ORIENTATION_PRESETS.get(preset, ORIENTATION_PRESETS[DEFAULT_ORIENTATION])
     return f"{entry['label']} ({''.join(preset_axcodes(preset))})"
-MODALITY_ORDER = ("qsm", "swi", "mip")
+# The study's own sequences: what the review store knows, what the inventory
+# records and what a label file can be drawn on.  Never more than these three.
+FIXED_MODALITY_ORDER = ("qsm", "swi", "mip")
 # Order of the toolbar segments and of shortcuts 1/2/3.  On the data this was
 # written for: SWI is the conventional first read for microbleeds, QSM
 # confirms the paramagnetic signal, the MIP is the overview.
-MODALITY_BUTTON_ORDER = dataset_config.SEQUENCE_ORDER
+FIXED_BUTTON_ORDER = tuple(dataset_config.SEQUENCE_ORDER)
+# What the window shows: the fixed sequences, then this reader's extra ones
+# for this database (see ``apply_extra_sequences``).  Lists, changed in place,
+# so everything that imported them sees the current set.
+MODALITY_ORDER: list[str] = list(FIXED_MODALITY_ORDER)
+MODALITY_BUTTON_ORDER: list[str] = list(FIXED_BUTTON_ORDER)
 # Which sequence's geometry a case's label file uses, most preferred first.
 # SWI leads because that is what a microbleed is read and drawn on; the first
 # one a case actually has wins, so a study without SWI still gets one answer.
 LABEL_REFERENCE_ORDER = dataset_config.LABEL_REFERENCE_ORDER
 # Names, not identities: the keys are fixed, what they are called is not.
 # ``apply_dataset_config`` refills these in place at start-up.
-MODALITY_LABELS = {key: MODALITY_SPECS[key]["label"] for key in MODALITY_ORDER}
+MODALITY_LABELS = {key: MODALITY_SPECS[key]["label"] for key in FIXED_MODALITY_ORDER}
 MODALITY_SHORT_LABELS = {
     key: MODALITY_SPECS[key].get("short", MODALITY_SPECS[key]["label"])
-    for key in MODALITY_ORDER
+    for key in FIXED_MODALITY_ORDER
 }
+# A reader's extra sequences (MPRAGE, say): key -> spec.  For looking only, and
+# known to this window alone -- the review store, the inventory and the shared
+# folder never hear of them, so a reader still on an older version cannot
+# meet a sequence it does not know.
+EXTRA_SPECS: dict[str, dict[str, Any]] = {}
+
+
+def is_extra(modality: str) -> bool:
+    return modality in EXTRA_SPECS
+
+
+def modality_spec(modality: str) -> dict[str, Any]:
+    """The spec of a fixed or an extra sequence (label, expected, segmentable)."""
+
+    return EXTRA_SPECS.get(modality) or MODALITY_SPECS.get(modality, {})
+
+
+def apply_extra_sequences(extras: list[dict]) -> None:
+    """Show these extra sequences (``[{label, suffix}]``) after the fixed ones."""
+
+    for key in list(EXTRA_SPECS):
+        MODALITY_LABELS.pop(key, None)
+        MODALITY_SHORT_LABELS.pop(key, None)
+    EXTRA_SPECS.clear()
+    for key, entry in zip(workstation.EXTRA_KEYS, extras[: workstation.MAX_EXTRAS]):
+        label = str(entry["label"])
+        suffix = str(entry["suffix"])
+        EXTRA_SPECS[key] = {
+            "label": label,
+            "short": label,
+            "suffix": suffix,
+            "expected": f"*{suffix}",
+            "segmentable": False,
+        }
+        MODALITY_LABELS[key] = label
+        MODALITY_SHORT_LABELS[key] = label
+    MODALITY_ORDER[:] = [*FIXED_MODALITY_ORDER, *EXTRA_SPECS]
+    MODALITY_BUTTON_ORDER[:] = [*FIXED_BUTTON_ORDER, *EXTRA_SPECS]
+
+
+def with_extra_paths(case: dict[str, Any] | None, data_root: Path) -> dict[str, Any] | None:
+    """The case row, with where its extra sequences are (``<key>_path``).
+
+    Looked up when the case is read rather than stored in the inventory: the
+    inventory is shared with readers who may not have these sequences, and a
+    folder listing is cheap next to reading a volume.
+    """
+
+    if case is None or not EXTRA_SPECS:
+        return case
+    case = dict(case)
+    folder = Path(data_root) / str(case["case_id"])
+    names: list[str] | None
+    try:
+        names = sorted(entry.name for entry in os.scandir(folder) if entry.is_file())
+    except OSError:
+        names = []
+    for key, spec in EXTRA_SPECS.items():
+        found = workstation.find_extra_file(folder, spec["suffix"], names)
+        case[f"{key}_path"] = str(found) if found is not None else None
+    return case
 
 
 def can_segment(modality: str) -> bool:
@@ -240,17 +311,17 @@ def can_segment(modality: str) -> bool:
     A projection smears a microbleed along the projection direction -- about
     seven times, measured on the data this was written for -- so a mask drawn
     there is a mask of an artefact.  Which sequences that applies to is the
-    study's to say.
+    study's to say.  An extra sequence never: it is there to look at.
     """
 
-    return bool(MODALITY_SPECS.get(modality, {}).get("segmentable", True))
+    return bool(modality_spec(modality).get("segmentable", True))
 
 
 def apply_dataset_config(config: dict | None = None) -> dict:
     """Load a dataset's shape into the store and into these tables."""
 
     checked = review_store_configure(config)
-    for key in MODALITY_ORDER:
+    for key in FIXED_MODALITY_ORDER:
         MODALITY_LABELS[key] = MODALITY_SPECS[key]["label"]
         MODALITY_SHORT_LABELS[key] = MODALITY_SPECS[key].get(
             "short", MODALITY_SPECS[key]["label"]
@@ -267,6 +338,9 @@ SHORTCUT_ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("sequence_1", f"Sequence: {MODALITY_LABELS[MODALITY_BUTTON_ORDER[0]]}", "1", "Sequences"),
     ("sequence_2", f"Sequence: {MODALITY_LABELS[MODALITY_BUTTON_ORDER[1]]}", "2", "Sequences"),
     ("sequence_3", f"Sequence: {MODALITY_LABELS[MODALITY_BUTTON_ORDER[2]]}", "3", "Sequences"),
+    # The extra sequences a reader adds in Settings; nothing when not added.
+    ("sequence_4", "Sequence: first extra", "4", "Sequences"),
+    ("sequence_5", "Sequence: second extra", "5", "Sequences"),
     ("verdict_yes", "Verdict: yes", "Y", "Review"),
     ("verdict_no", "Verdict: no", "N", "Review"),
     ("verdict_unset", "Verdict: not set", "0", "Review"),
@@ -950,7 +1024,7 @@ class ViewerSettings:
     @property
     def default_modality(self) -> str:
         value = str(self.store.value("reading/default_modality", "swi") or "swi").lower()
-        return value if value in set(MODALITY_ORDER) | {"last"} else "swi"
+        return value if value in set(FIXED_MODALITY_ORDER) | {"last"} else "swi"
 
     @property
     def prefetch_enabled(self) -> bool:
@@ -1051,9 +1125,21 @@ class ViewerSettings:
     # ------------------------------------------------------------ shortcuts --
     def shortcut(self, action: str) -> str:
         stored = self.store.value(f"shortcuts/{action}", None)
-        if stored is None:
-            return SHORTCUT_DEFAULTS.get(action, "")
-        return str(stored)
+        if stored is not None:
+            return str(stored)
+        default = SHORTCUT_DEFAULTS.get(action, "")
+        # An action added in a later version arrives with its default key; if
+        # the reader has already given that key to something else, the two
+        # would cancel each other out in Qt and the reader's own one would
+        # stop working.  Theirs wins, and the new action starts unbound.
+        if default:
+            for other in SHORTCUT_DEFAULTS:
+                if other == action:
+                    continue
+                theirs = self.store.value(f"shortcuts/{other}", None)
+                if theirs is not None and str(theirs).lower() == default.lower():
+                    return ""
+        return default
 
     def shortcuts(self) -> dict[str, str]:
         return {action: self.shortcut(action) for action in SHORTCUT_DEFAULTS}
@@ -1108,6 +1194,15 @@ class ViewerSettings:
             json.dumps([item.as_dict() for item in entries[:limit]], ensure_ascii=False),
         )
         self.store.sync()
+
+    # ------------------------------------------------------ extra sequences --
+    def extra_sequences(self, db_key: str) -> list[dict]:
+        """This reader's extra sequences for one database (see workstation)."""
+
+        return workstation.load_extras(self.store, db_key)
+
+    def set_extra_sequences(self, db_key: str, extras: list[dict]) -> None:
+        workstation.save_extras(self.store, db_key, extras)
 
     @property
     def queue_pinned(self) -> bool:
@@ -1296,9 +1391,21 @@ class CollapsibleSection(QWidget):
 class SettingsDialog(QDialog):
     """Reading, display and keyboard preferences."""
 
-    def __init__(self, settings: ViewerSettings, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        settings: ViewerSettings,
+        parent: QWidget | None = None,
+        *,
+        db_key: str | None = None,
+        db_name: str = "",
+    ) -> None:
         super().__init__(parent)
         self.settings = settings
+        # Extra sequences belong to one database; without one there is no tab.
+        self.db_key = db_key
+        self.db_name = db_name
+        self.extras_rows: list[tuple[QLineEdit, QLineEdit]] = []
+        self.extras_changed = False
         self.setWindowTitle("Microbleed Review · Preferences")
         self.setMinimumWidth(520)
         self.setMinimumHeight(430)
@@ -1309,6 +1416,8 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._build_reading_tab(), "Reading")
         tabs.addTab(self._build_display_tab(), "Display")
         tabs.addTab(self._build_shortcut_tab(), "Shortcuts")
+        if db_key:
+            tabs.addTab(self._build_sequences_tab(), "Sequences")
         root.addWidget(tabs, 1)
 
         buttons = QDialogButtonBox(
@@ -1388,7 +1497,9 @@ class SettingsDialog(QDialog):
         modality_row = QHBoxLayout()
         modality_row.addWidget(_label("Open cases on:", color=COLORS["dim"], size=9))
         self.modality_combo = QComboBox()
-        for key in MODALITY_BUTTON_ORDER:
+        # The study's sequences only: an extra one may be missing from any
+        # case, which makes it a poor place to open every case on.
+        for key in FIXED_BUTTON_ORDER:
             self.modality_combo.addItem(MODALITY_LABELS[key], key)
         self.modality_combo.addItem("Last used", "last")
         index = self.modality_combo.findData(settings.default_modality)
@@ -1549,6 +1660,125 @@ class SettingsDialog(QDialog):
         layout.addWidget(hint)
         return page
 
+    # ------------------------------------------------------ extra sequences --
+    def _build_sequences_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+        layout.setContentsMargins(12, 12, 12, 12)
+        title = _label(
+            f"Extra sequences for {self.db_name or 'this database'}",
+            color=COLORS["accent"],
+            bold=True,
+        )
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        hint = _label(
+            "Shown after the study's own sequences, on keys 4 and 5. For looking only: "
+            "nothing can be drawn or recorded on them. A sequence is found by the end of "
+            "its filename; a case without the file shows it as missing. Kept for you, on "
+            "this PC, for this database only.",
+            color=COLORS["dim"],
+            size=9,
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.extras_box = QVBoxLayout()
+        self.extras_box.setSpacing(6)
+        layout.addLayout(self.extras_box)
+        buttons = QHBoxLayout()
+        self.add_mprage_btn = QPushButton("Add MPRAGE")
+        self.add_mprage_btn.clicked.connect(lambda _checked=False: self.add_mprage())
+        self.add_custom_btn = QPushButton("Add another…")
+        self.add_custom_btn.clicked.connect(lambda _checked=False: self.add_custom_extra())
+        buttons.addWidget(self.add_mprage_btn)
+        buttons.addWidget(self.add_custom_btn)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.extras_error = _label("", color=COLORS["warn"], size=9)
+        self.extras_error.setWordWrap(True)
+        layout.addWidget(self.extras_error)
+        layout.addStretch(1)
+        self._initial_extras = self.settings.extra_sequences(self.db_key or "")
+        for entry in self._initial_extras:
+            self._add_extra_row(entry["label"], entry["suffix"])
+        self._refresh_extra_buttons()
+        return page
+
+    def _add_extra_row(self, label: str, suffix: str) -> None:
+        name = QLineEdit(label)
+        name.setPlaceholderText("name, e.g. FLAIR")
+        name.setFixedWidth(110)
+        ending = QLineEdit(suffix)
+        ending.setPlaceholderText("end of the filename, e.g. FLAIR.nii.gz")
+        self.extras_rows.append((name, ending))
+        self._redraw_extra_rows()
+
+    def _redraw_extra_rows(self) -> None:
+        while self.extras_box.count():
+            item = self.extras_box.takeAt(0)
+            row = item.layout()
+            if row is not None:
+                while row.count():
+                    child = row.takeAt(0).widget()
+                    if child is not None and not any(child in pair for pair in self.extras_rows):
+                        child.deleteLater()
+        for index, (name, ending) in enumerate(self.extras_rows):
+            row = QHBoxLayout()
+            row.addWidget(_label(f"{index + len(FIXED_BUTTON_ORDER) + 1}", color=COLORS["dim"], size=9))
+            row.addWidget(name)
+            row.addWidget(ending, 1)
+            remove = QPushButton("Remove")
+            remove.clicked.connect(lambda _checked=False, at=index: self.remove_extra(at))
+            row.addWidget(remove)
+            self.extras_box.addLayout(row)
+
+    def _refresh_extra_buttons(self) -> None:
+        full = len(self.extras_rows) >= workstation.MAX_EXTRAS
+        has_mprage = any(
+            name.text().strip().lower() == workstation.MPRAGE_PRESET["label"].lower()
+            for name, _ending in self.extras_rows
+        )
+        self.add_mprage_btn.setEnabled(not full and not has_mprage)
+        self.add_custom_btn.setEnabled(not full)
+
+    def add_mprage(self) -> None:
+        if len(self.extras_rows) < workstation.MAX_EXTRAS:
+            self._add_extra_row(workstation.MPRAGE_PRESET["label"], workstation.MPRAGE_PRESET["suffix"])
+        self._refresh_extra_buttons()
+
+    def add_custom_extra(self) -> None:
+        if len(self.extras_rows) < workstation.MAX_EXTRAS:
+            self._add_extra_row("", "")
+            self.extras_rows[-1][0].setFocus()
+        self._refresh_extra_buttons()
+
+    def remove_extra(self, index: int) -> None:
+        if 0 <= index < len(self.extras_rows):
+            name, ending = self.extras_rows.pop(index)
+            name.deleteLater()
+            ending.deleteLater()
+            self._redraw_extra_rows()
+        self._refresh_extra_buttons()
+
+    def _collect_extras(self) -> list[dict] | None:
+        """The extras as entered, checked; None (and a message) if unusable."""
+
+        fixed = {
+            key: {"label": MODALITY_LABELS[key], "suffix": MODALITY_SPECS[key]["suffixes"][0]}
+            for key in FIXED_MODALITY_ORDER
+        }
+        entered = [
+            {"label": name.text(), "suffix": ending.text()} for name, ending in self.extras_rows
+        ]
+        try:
+            extras = workstation.validate_extras(entered, fixed)
+        except workstation.ExtraSequenceError as exc:
+            self.extras_error.setText(str(exc))
+            return None
+        self.extras_error.setText("")
+        return extras
+
     def _reset_all_shortcuts(self) -> None:
         for action, edit in self.shortcut_edits.items():
             edit.setKeySequence(QKeySequence(SHORTCUT_DEFAULTS.get(action, "")))
@@ -1579,6 +1809,15 @@ class SettingsDialog(QDialog):
         bindings = self._collect_shortcuts()
         if bindings is None:
             return
+        extras = self._collect_extras() if self.db_key else None
+        if self.db_key and extras is None:
+            tabs = self.findChild(QTabWidget)
+            if tabs is not None:
+                tabs.setCurrentIndex(tabs.count() - 1)
+            return
+        if self.db_key and extras != self._initial_extras:
+            self.settings.set_extra_sequences(self.db_key, extras)
+            self.extras_changed = True
         self.settings.update(
             auto_zoom=self.auto_zoom_cb.isChecked(),
             lesion_fov_mm=float(self.fov_spin.value()),
@@ -2359,13 +2598,14 @@ class DatasetDialog(QDialog):
         chosen = self._ask_for_hub_folder()
         if not chosen:
             return
-        if not hub_store.is_hub(chosen):
-            self.problem_label.setText(
-                f"{chosen} is not a shared review folder (it has no {hub_store.HUB_FILE}). "
-                "The person who set up the study creates one with tools/hub_admin.py init."
-            )
+        try:
+            shared = open_or_create_hub(self, chosen)
+        except hub_store.HubError as exc:
+            self.problem_label.setText(str(exc))
             return
-        self.hub_root = Path(chosen)
+        if shared is None:
+            return
+        self.hub_root = shared.root
         self.accept()
 
     def _build_format_section(self):
@@ -2400,7 +2640,7 @@ class DatasetDialog(QDialog):
         )
 
         self.sequence_rows: dict[str, tuple] = {}
-        for key in MODALITY_BUTTON_ORDER:
+        for key in FIXED_BUTTON_ORDER:
             entry = self.config["sequences"][key]
             row = QHBoxLayout()
             row.setSpacing(6)
@@ -4324,6 +4564,30 @@ def view_session(
 MIN_PASSWORD_LENGTH = 4
 
 
+class _PickOnlyComboBox(QComboBox):
+    """A combo whose choice is made only from its open list.
+
+    Used where choosing does something at once (opens another database): the
+    wheel passing over it and arrow keys on the closed box change nothing.
+    """
+
+    _STEP_KEYS = {
+        Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
+        Qt.Key.Key_Home, Qt.Key.Key_End,
+    }
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt override
+        event.ignore()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if event.key() in self._STEP_KEYS and not (
+            event.modifiers() & Qt.KeyboardModifier.AltModifier
+        ):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+
 class HubLoginDialog(QDialog):
     """Who is reading, from a shared folder: pick a reader and prove it.
 
@@ -4341,10 +4605,14 @@ class HubLoginDialog(QDialog):
         *,
         settings: "ViewerSettings | None" = None,
         initial_reader: str = "",
+        focus_database: bool = False,
     ) -> None:
         super().__init__(parent)
         self.shared = shared
         self.settings = settings
+        # Set when the reader picked another database here; the dialog then
+        # closes without signing in and the caller opens that one instead.
+        self.switch_to: Path | None = None
         self.workspace: "hub_store.Workspace | None" = None
         self.session: dict[str, Any] | None = None
         self.token: str | None = None
@@ -4360,6 +4628,30 @@ class HubLoginDialog(QDialog):
         layout.addWidget(where)
 
         self.form = QFormLayout()
+        database_row = QHBoxLayout()
+        database_row.setSpacing(4)
+        self.database_combo = _PickOnlyComboBox()
+        self.database_combo.setToolTip(
+            "The shared folders you have used. Choosing one opens it."
+        )
+        # Choosing a database opens it, as a reader expects of a list like
+        # this.  Only a deliberate choice from the open list does: the wheel
+        # and the arrow keys on the closed box are ignored, so a reader
+        # reaching for their name cannot land in another project.
+        self.database_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        database_row.addWidget(self.database_combo, 1)
+        manage = QToolButton()
+        manage.setText("…")
+        manage.setToolTip("Add a shared folder, or forget one")
+        manage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.database_menu = QMenu(manage)
+        self.database_menu.aboutToShow.connect(self._fill_database_menu)
+        self._fill_database_menu()
+        manage.setMenu(self.database_menu)
+        database_row.addWidget(manage)
+        self.form.addRow("Database:", database_row)
+        self._fill_databases()
+        self.database_combo.activated.connect(lambda _index: self.switch_database())
         self.reader_combo = QComboBox()
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("your name, as it should appear in the results")
@@ -4394,6 +4686,108 @@ class HubLoginDialog(QDialog):
         self._fill_readers(initial_reader)
         self.reader_combo.currentIndexChanged.connect(lambda _index: self._on_reader_changed())
         self._on_reader_changed()
+
+        if focus_database:
+            QTimer.singleShot(0, self.database_combo.showPopup)
+        else:
+            # Where v1.2 started: the reader's name, or straight to the
+            # password when the remembered reader already has one.
+            first = self.password_edit if not self._needs_new_password() else self.reader_combo
+            QTimer.singleShot(0, first.setFocus)
+
+    # ----------------------------------------------------------- databases --
+    def _fill_databases(self) -> None:
+        """The remembered folders, this one first and selected."""
+
+        entries = workstation.recent_hubs(self.settings.store) if self.settings is not None else []
+        here = {"path": str(self.shared.root), "name": hub_display_name(self.shared)}
+        others = [
+            entry for entry in entries
+            if not workstation._same_path(entry["path"], self.shared.root)
+        ]
+        self.database_combo.blockSignals(True)
+        self.database_combo.clear()
+        for entry in [here, *others]:
+            self.database_combo.addItem(f"{entry['name']}  —  {entry['path']}", str(entry["path"]))
+            self.database_combo.setItemData(
+                self.database_combo.count() - 1, str(entry["path"]), Qt.ItemDataRole.ToolTipRole
+            )
+        self.database_combo.setCurrentIndex(0)
+        self.database_combo.blockSignals(False)
+
+    def _fill_database_menu(self) -> None:
+        """Add, and one Forget entry per other database.
+
+        Forgetting cannot work on "the selected one" any more: selecting a
+        database opens it.  The one open here is not offered.
+        """
+
+        menu = self.database_menu
+        menu.clear()
+        menu.addAction("Add shared folder…", self.add_database)
+        forget = menu.addMenu("Forget")
+        entries = workstation.recent_hubs(self.settings.store) if self.settings is not None else []
+        others = [entry for entry in entries if not workstation._same_path(entry["path"], self.shared.root)]
+        for entry in others:
+            forget.addAction(
+                f"{entry['name']}  —  {entry['path']}",
+                lambda folder=Path(entry["path"]): self.forget_database(folder),
+            )
+        forget.setEnabled(bool(others))
+        if not others:
+            forget.setToolTip("Only the database open here is remembered")
+
+    def _selected_database(self) -> Path | None:
+        value = str(self.database_combo.currentData() or "")
+        return Path(value) if value else None
+
+    def switch_database(self) -> None:
+        chosen = self._selected_database()
+        if chosen is None or workstation._same_path(chosen, self.shared.root):
+            return
+        self._switch(chosen)
+
+    def _switch(self, folder: Path) -> None:
+        self.switch_to = Path(folder)
+        self.reject()
+
+    def _ask_for_folder(self) -> str:
+        return QFileDialog.getExistingDirectory(self, "Choose the shared review folder")
+
+    def add_database(self) -> None:
+        folder = self._ask_for_folder()
+        if not folder:
+            return
+        try:
+            shared = open_or_create_hub(self, folder)
+        except hub_store.HubError as exc:
+            self._fail(str(exc))
+            return
+        if shared is None:
+            return
+        if self.settings is not None:
+            workstation.remember_hub(
+                self.settings.store, shared.root, shared.hub_id, hub_display_name(shared)
+            )
+        if workstation._same_path(shared.root, self.shared.root):
+            self._fill_databases()
+            return
+        self._switch(shared.root)
+
+    def forget_database(self, folder: Path | None = None) -> None:
+        """Drop a folder from the list; not the one this dialog is signing in to."""
+
+        target = Path(folder) if folder is not None else self._selected_database()
+        if target is None:
+            return
+        if workstation._same_path(target, self.shared.root):
+            self._fail(
+                "This is the database open here. Switch to another one first, then forget this one."
+            )
+            return
+        if self.settings is not None:
+            workstation.forget_hub(self.settings.store, target)
+        self._fill_databases()
 
     # --------------------------------------------------------------- state --
     def _fill_readers(self, initial: str) -> None:
@@ -5204,6 +5598,8 @@ class MicrobleedViewer(QMainWindow):
         # Set when the reader chose to sign in as somebody else; whoever
         # opened the window opens the sign-in again once it has closed.
         self.sign_in_again = False
+        # ...and with the database list open, when it was another database.
+        self.switch_database_requested = False
         self.db_path = Path(db_path)
         self.data_root = Path(data_root)
         self.settings = settings or ViewerSettings()
@@ -5213,6 +5609,9 @@ class MicrobleedViewer(QMainWindow):
         self.session = dict(session)
         self.reader_id = str(session["reader_id"])
         self.review_round = int(session["review_round"])
+        # Before anything is built: the toolbar, the shortcuts and the volume
+        # tables all take their sequences from this.
+        apply_extra_sequences(self.settings.extra_sequences(self.database_key))
         self.session_id = str(session["session_id"])
         self.setWindowTitle(self._window_title())
         # The window carries the icon itself, so it is right even when the
@@ -5375,6 +5774,106 @@ class MicrobleedViewer(QMainWindow):
             QTimer.singleShot(0, lambda case_id=initial: self.load_case(case_id))
 
     # ------------------------------------------------------------------ UI --
+    def _make_modality_segments(self) -> "SegmentedControl":
+        segments = SegmentedControl(
+            [(key, MODALITY_SHORT_LABELS[key]) for key in MODALITY_BUTTON_ORDER]
+        )
+        for position, key in enumerate(MODALITY_BUTTON_ORDER, start=1):
+            button = segments.button(key)
+            if button is None:
+                continue
+            button.setToolTip(f"{MODALITY_LABELS[key]}  ({position})")
+            button.setMinimumWidth(52)
+        segments.set_current_key(self.current_modality)
+        segments.selected.connect(self.set_modality)
+        return segments
+
+    def rebuild_sequence_controls(self) -> None:
+        """Rebuild the sequence buttons after the extra sequences changed."""
+
+        old = self.modality_segments
+        if self.current_modality not in MODALITY_ORDER:
+            self.current_modality = "swi" if "swi" in MODALITY_ORDER else MODALITY_ORDER[0]
+        self.modality_segments = self._make_modality_segments()
+        self._toolbar_layout.replaceWidget(old, self.modality_segments)
+        old.hide()
+        old.deleteLater()
+        self._refresh_modality_tooltips()
+        self._refresh_shortcut_hints()
+        self._refresh_extra_filters()
+
+    def _refresh_extra_filters(self) -> None:
+        """Name a filter after each extra sequence; hide the unused ones.
+
+        A filter whose sequence is gone is switched off as it is hidden, so
+        it cannot go on shortening the queue out of sight.
+        """
+
+        if not hasattr(self, "extra_filter_cbs"):
+            return
+        changed = False
+        for key, checkbox in self.extra_filter_cbs.items():
+            spec = EXTRA_SPECS.get(key)
+            if spec is None:
+                if checkbox.isChecked():
+                    checkbox.blockSignals(True)
+                    checkbox.setChecked(False)
+                    checkbox.blockSignals(False)
+                    changed = True
+            else:
+                checkbox.setText(f"Has {spec['label']}")
+                checkbox.setToolTip(
+                    f"Show only cases whose folder has a {spec['label']} file "
+                    f"(ending {spec['suffix']}).\n"
+                    "Looked up the first time this is switched on."
+                )
+            action = self._filter_actions.get(checkbox) if hasattr(self, "_filter_actions") else None
+            if action is not None:
+                action.setVisible(spec is not None)
+        if changed and hasattr(self, "filter_btn"):
+            self._update_filter_badge()
+            self._apply_case_filters()
+
+    def _cases_with_extra(self, key: str) -> set[str]:
+        """The cases in the queue whose folder has extra sequence ``key``.
+
+        Each case folder is listed once per file ending and remembered: on the
+        share that is a few milliseconds a folder, too slow to repeat on every
+        keystroke in the search box but fine once.
+        """
+
+        spec = EXTRA_SPECS[key]
+        root = Path(self.data_root)
+        known = self._extra_presence.setdefault((str(root), spec["suffix"]), {})
+        missing = [str(item["case_id"]) for item in self.all_cases if str(item["case_id"]) not in known]
+        if missing:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                for case_id in missing:
+                    found = workstation.find_extra_file(root / case_id, spec["suffix"])
+                    known[case_id] = found is not None
+            finally:
+                QApplication.restoreOverrideCursor()
+        return {case_id for case_id, present in known.items() if present}
+
+    @property
+    def database_key(self) -> str:
+        """What this reader's per-database settings are filed under.
+
+        A shared folder by its id, which survives the folder being moved or
+        mapped to another drive letter; a single database by its path.
+        """
+
+        if self._hub_sync is not None:
+            return workstation.hub_key(self._hub_sync.workspace.hub.hub_id)
+        return workstation.database_key(self.db_path)
+
+    @property
+    def database_name(self) -> str:
+        if self._hub_sync is not None:
+            return hub_display_name(self._hub_sync.workspace.hub)
+        return self.dataset.name
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -5510,17 +6009,10 @@ class MicrobleedViewer(QMainWindow):
         layout.addWidget(self._toolbar_divider())
 
         # Sequence switching is the most frequent action during a read, so it
-        # is a one-click segmented control with 1/2/3 shortcuts.
-        self.modality_segments = SegmentedControl(
-            [(key, MODALITY_SHORT_LABELS[key]) for key in MODALITY_BUTTON_ORDER]
-        )
-        for position, key in enumerate(MODALITY_BUTTON_ORDER, start=1):
-            button = self.modality_segments.button(key)
-            if button is not None:
-                button.setToolTip(f"{MODALITY_LABELS[key]}  ({position})")
-            button.setMinimumWidth(52)
-        self.modality_segments.set_current_key(self.current_modality)
-        self.modality_segments.selected.connect(self.set_modality)
+        # is a one-click segmented control with 1/2/3 shortcuts (4/5 for a
+        # reader's extra sequences).
+        self.modality_segments = self._make_modality_segments()
+        self._toolbar_layout = layout
         layout.addWidget(self.modality_segments)
         layout.addWidget(self._toolbar_divider())
 
@@ -6539,6 +7031,14 @@ class MicrobleedViewer(QMainWindow):
             "Show only the cases marked * — the ones a model has produced a\n"
             "segmentation for (More ▾ → Developer mode)"
         )
+        # One per extra sequence slot; named after, and shown only for, the
+        # extra sequences this reader has set up for this database.
+        self.extra_filter_cbs: dict[str, QCheckBox] = {
+            key: QCheckBox() for key in workstation.EXTRA_KEYS
+        }
+        # Which cases have each extra sequence, looked up the first time its
+        # filter is used: (data root, file ending) -> {case id: has it}.
+        self._extra_presence: dict[tuple[str, str], dict[str, bool]] = {}
         self.filter_checkboxes = (
             self.hide_missing_cb,
             self.complete_only_cb,
@@ -6547,6 +7047,7 @@ class MicrobleedViewer(QMainWindow):
             self.source_unverified_cb,
             self.adjudication_cb,
             self.disagreement_cb,
+            *self.extra_filter_cbs.values(),
             self.external_only_cb,
         )
         self._filter_actions: dict[QCheckBox, QWidgetAction] = {}
@@ -6563,6 +7064,7 @@ class MicrobleedViewer(QMainWindow):
         self._filter_actions[self.external_only_cb].setVisible(
             self.settings.developer_mode
         )
+        self._refresh_extra_filters()
         self.filter_btn = QPushButton("Filters")
         self.filter_btn.setObjectName("IconButton")
         self.filter_btn.setToolTip("Narrow the case queue")
@@ -6625,6 +7127,11 @@ class MicrobleedViewer(QMainWindow):
             "adjudication": self.adjudication_cb,
             "disagreement": self.disagreement_cb,
         }
+        # Only for an extra sequence this database still has: a hidden filter
+        # left on would shorten the queue with nothing to say why.
+        for key, checkbox in self.extra_filter_cbs.items():
+            if key in EXTRA_SPECS:
+                controls[f"has_{key}"] = checkbox
         for key, control in controls.items():
             if key not in filters:
                 continue
@@ -6705,8 +7212,14 @@ class MicrobleedViewer(QMainWindow):
             "maximize_view": lambda: self.toggle_maximized_view(None),
             "refresh_files": self.refresh_inventory,
         }
-        for position, modality in enumerate(MODALITY_BUTTON_ORDER, start=1):
-            callbacks[f"sequence_{position}"] = lambda name=modality: self.set_modality(name)
+        # Looked up when pressed, so a slot filled or emptied in Settings
+        # needs no rebinding; an empty slot does nothing.
+        for position in range(1, len(FIXED_BUTTON_ORDER) + workstation.MAX_EXTRAS + 1):
+            callbacks[f"sequence_{position}"] = lambda index=position - 1: (
+                self.set_modality(MODALITY_BUTTON_ORDER[index])
+                if index < len(MODALITY_BUTTON_ORDER)
+                else None
+            )
         return callbacks
 
     def _bind_shortcuts(self) -> None:
@@ -6779,6 +7292,17 @@ class MicrobleedViewer(QMainWindow):
             self.set_variant_peek(False)
         super().changeEvent(event)
 
+    @staticmethod
+    def _sequence_action_label(action: str, label: str) -> str:
+        """The legend line of a sequence shortcut; empty for an unused extra slot."""
+
+        if not action.startswith("sequence_"):
+            return label
+        index = int(action.rsplit("_", 1)[1]) - 1
+        if index >= len(MODALITY_BUTTON_ORDER):
+            return ""
+        return f"Sequence: {MODALITY_LABELS[MODALITY_BUTTON_ORDER[index]]}"
+
     def _refresh_shortcut_hints(self) -> None:
         """Keep tooltips and the sidebar legend showing the live bindings."""
 
@@ -6789,9 +7313,9 @@ class MicrobleedViewer(QMainWindow):
             lines = []
             for group in ("Sequences", "Review", "Navigation", "View"):
                 entries = [
-                    f"{key(action):<12} {label}"
+                    f"{key(action):<12} {self._sequence_action_label(action, label)}"
                     for action, label, _default, action_group in SHORTCUT_ACTIONS
-                    if action_group == group
+                    if action_group == group and self._sequence_action_label(action, label)
                 ]
                 if entries:
                     lines.extend(entries)
@@ -6856,9 +7380,16 @@ class MicrobleedViewer(QMainWindow):
 
     def _apply_case_filters(self) -> None:
         search = self.case_search.text().strip().lower() if hasattr(self, "case_search") else ""
+        with_extras = [
+            self._cases_with_extra(key)
+            for key, checkbox in getattr(self, "extra_filter_cbs", {}).items()
+            if checkbox.isChecked() and key in EXTRA_SPECS
+        ]
         filtered: list[dict[str, Any]] = []
         for item in self.all_cases:
             if search and search not in str(item["case_id"]).lower():
+                continue
+            if any(str(item["case_id"]) not in present for present in with_extras):
                 continue
             if getattr(self, "hide_missing_cb", None) and self.hide_missing_cb.isChecked() and item["file_status"] in {"all_missing", "missing_folder"}:
                 continue
@@ -6896,13 +7427,21 @@ class MicrobleedViewer(QMainWindow):
                 # the case/modality is loaded. Filters still use inventory
                 # state behind the scenes.
                 progress = f"{reviewed}/{total} reviewed" if total else "no findings"
+                # A case entry stands for the whole scan, so it is not counted
+                # as a finding -- but it still has to be decided, so the
+                # reviewed/total progress above keeps it.
+                entries = int(item.get("case_entry_count") or 0)
+                findings = total - entries
+                if entries:
+                    progress = "read" if reviewed >= total else ("in progress" if reviewed else "not read yet")
+                count_text = _human_count(findings, "finding") if findings or not entries else "no findings yet"
                 # Model output exists for a handful of cases out of hundreds,
                 # so without a mark the only way to find them is to open each.
                 # On the identifier rather than at the end of the row: that is
                 # where the eye is when it is looking for a case.
                 outputs = self.external_index.get(str(item["case_id"])) or []
                 marked = f"{item['case_id']}*" if outputs else str(item["case_id"])
-                text = f"{marked}      {_human_count(total, 'finding')}  ·  {progress}"
+                text = f"{marked}      {count_text}  ·  {progress}"
                 list_item = QListWidgetItem(text)
                 list_item.setData(Qt.ItemDataRole.UserRole, item["case_id"])
                 if total and reviewed >= total:
@@ -6990,7 +7529,7 @@ class MicrobleedViewer(QMainWindow):
         # lost work, so it is the moment to say so.
         if not self._confirm_unconfirmed_segmentations():
             return False
-        case = get_case(self.db_path, case_id)
+        case = with_extra_paths(get_case(self.db_path, case_id), self.data_root)
         if case is None:
             self._set_status(f"Case {case_id} was not found in the shared datasheet.", COLORS["danger"])
             return False
@@ -7048,7 +7587,12 @@ class MicrobleedViewer(QMainWindow):
             reader_id=self.reader_id,
             review_round=self.review_round,
             case_id=case_id,
-            details={"paths_present": {key: bool(value) for key, value in paths.items()}},
+            # The study's sequences only: the log is published with the reader's work.
+            details={
+                "paths_present": {
+                    key: bool(value) for key, value in paths.items() if not is_extra(key)
+                }
+            },
         )
         return True
 
@@ -7420,7 +7964,9 @@ class MicrobleedViewer(QMainWindow):
             return []
         if index + 1 >= len(self.visible_cases):
             return []
-        case = get_case(self.db_path, str(self.visible_cases[index + 1]["case_id"]))
+        case = with_extra_paths(
+            get_case(self.db_path, str(self.visible_cases[index + 1]["case_id"])), self.data_root
+        )
         if case is None:
             return []
         axcodes = self.settings.axcodes
@@ -7527,7 +8073,7 @@ class MicrobleedViewer(QMainWindow):
             else:
                 panel.canvas.set_missing(
                     f"This case has no {MODALITY_LABELS[self.current_modality]} file.\n"
-                    f"Expected: {MODALITY_SPECS[self.current_modality]['expected']}"
+                    f"Expected: {modality_spec(self.current_modality).get('expected', '')}"
                 )
             panel.canvas.update()
 
@@ -7535,7 +8081,9 @@ class MicrobleedViewer(QMainWindow):
         # ``case`` comes from ``case_inventory`` and carries no finding count,
         # so the loaded targets are the reliable source for this line.
         case_id = str(case["case_id"])
-        self.case_title.setText(f"{case_id}   ·   {_human_count(len(self.targets), 'finding')}")
+        # A case entry is the whole scan, not a finding (review_store.is_case_entry).
+        findings = sum(1 for target in self.targets if not target.get("is_case_entry"))
+        self.case_title.setText(f"{case_id}   ·   {_human_count(findings, 'finding')}")
         self.case_status.setText("Loading the required AffineRestored files…")
         self._update_finding_buttons()
 
@@ -7567,22 +8115,36 @@ class MicrobleedViewer(QMainWindow):
             name = target["label"]
             if target.get("origin", "Source") == "Source":
                 name = name.replace("Source ", "")
-            head = f"{name}  ·  {region}"
-            tail = f"me: {_short_status(target.get('reader_verify'), target.get('reader_comment'))}"
-            tail += f"  ·  source: {_short_status(target.get('source_verify'))}"
-            if moved:
-                tail += f"  ·  moved {moved:.1f} mm"
+            decided = target.get("reader_verify") is not None or bool(str(target.get("reader_comment") or "").strip())
+            if target.get("is_case_entry"):
+                # The whole scan, not a finding: its only question is whether
+                # the reader has read all of it.
+                head = "Whole scan"
+                tail = "read" if decided else "not read yet"
+            else:
+                head = f"{name}  ·  {region}"
+                tail = f"me: {_short_status(target.get('reader_verify'), target.get('reader_comment'))}"
+                tail += f"  ·  source: {_short_status(target.get('source_verify'))}"
+                if moved:
+                    tail += f"  ·  moved {moved:.1f} mm"
             halves.append((head, tail))
             item = QListWidgetItem(f"{head}  ·  {tail}")
             item.setData(Qt.ItemDataRole.UserRole, target["target_id"])
-            if target.get("reader_verify") is not None or str(target.get("reader_comment") or "").strip():
+            if decided:
                 item.setForeground(QColor(COLORS["success"]))
-            item.setToolTip(
-                f"{target['label']} · {target.get('origin', 'Source')}\n"
-                f"RAS ({float(target['ras'][0]):.3f}, {float(target['ras'][1]):.3f}, {float(target['ras'][2]):.3f})\n"
-                f"My review: {reader_status} · source verified: {source_verify}"
-                + (f"\nMoved {moved:.1f} mm from the source position" if moved else "")
-            )
+            if target.get("is_case_entry"):
+                item.setToolTip(
+                    "Not a finding: it stands for the whole scan. Read the whole scan, add every "
+                    "microbleed with Add here, then give this entry a verdict (Y or N) -- the case "
+                    "then turns green."
+                )
+            else:
+                item.setToolTip(
+                    f"{target['label']} · {target.get('origin', 'Source')}\n"
+                    f"RAS ({float(target['ras'][0]):.3f}, {float(target['ras'][1]):.3f}, {float(target['ras'][2]):.3f})\n"
+                    f"My review: {reader_status} · source verified: {source_verify}"
+                    + (f"\nMoved {moved:.1f} mm from the source position" if moved else "")
+                )
             self.target_list.addItem(item)
         self._finding_row_halves = halves
         self.target_list.blockSignals(False)
@@ -7700,7 +8262,7 @@ class MicrobleedViewer(QMainWindow):
         variant = self._current_variant()
         ras = tuple(float(value) for value in (variant["ras"] if variant else target["ras"]))
         self.target_ras = ras
-        self.marker_ras = ras
+        self.marker_ras = self._marker_position(target, ras)
         self._set_coordinate_spins(ras)
         self._set_manual_spins(ras)
         self.return_btn.setEnabled(True)
@@ -7775,7 +8337,7 @@ class MicrobleedViewer(QMainWindow):
         variant = self._current_variant()
         ras = variant["ras"] if variant else self.selected_target["ras"]
         self.target_ras = tuple(float(value) for value in ras)
-        self.marker_ras = self.target_ras
+        self.marker_ras = self._marker_position(self.selected_target, self.target_ras)
         self._set_coordinate_spins(self.target_ras)
         self._apply_target_to_views(recenter=True)
         self._set_status(f"Returned to {self.selected_target['label']}", COLORS["accent"])
@@ -7847,6 +8409,21 @@ class MicrobleedViewer(QMainWindow):
         )
         return True
 
+    @staticmethod
+    def _marker_position(
+        target: dict[str, Any] | None, ras: tuple[float, ...]
+    ) -> tuple[float, ...] | None:
+        """Where the finding's marker goes -- nowhere for a case entry.
+
+        A case entry's position is only the centre of the scan, where the
+        case opens.  Marking it would point at a lesion that is not there,
+        and "finding is 12 slices ahead" would send the reader back to it.
+        """
+
+        if target is not None and target.get("is_case_entry"):
+            return None
+        return ras
+
     def _neighbour_voxels(self, volume: Volume | None) -> list[np.ndarray]:
         """Display voxels of the other findings of this case."""
 
@@ -7855,7 +8432,8 @@ class MicrobleedViewer(QMainWindow):
         selected_id = self.selected_target["target_id"] if self.selected_target else None
         voxels: list[np.ndarray] = []
         for target in self.targets:
-            if target["target_id"] == selected_id:
+            # The centre of the scan is not a finding to show beside the others.
+            if target["target_id"] == selected_id or target.get("is_case_entry"):
                 continue
             # Show each neighbour where this reader believes it is.
             ras = target.get("effective_ras") or target["ras"]
@@ -8018,6 +8596,10 @@ class MicrobleedViewer(QMainWindow):
         # reader back to Autofit, so the zoom and pan of each view are kept.
         self._apply_current_modality(reset_view=False)
         self._set_status(f"{MODALITY_LABELS[modality]}", COLORS["accent"])
+        if is_extra(modality):
+            # Not logged: the log is published, and an extra is this PC's alone.
+            self._schedule_session_save()
+            return
         self._log_event(
             "modality_changed",
             session_id=self.session_id,
@@ -8076,8 +8658,10 @@ class MicrobleedViewer(QMainWindow):
             if self.load_errors.get(modality):
                 message = f"{MODALITY_LABELS[modality]} cannot be loaded.\n{self.load_errors[modality]}"
             else:
-                expected = MODALITY_SPECS[modality]["expected"]
-                if self.current_case is not None and not bool(self.current_case.get("folder_exists")):
+                expected = modality_spec(modality).get("expected", "")
+                if is_extra(modality):
+                    message = f"This case has no {MODALITY_LABELS[modality]} file.\nExpected: {expected}"
+                elif self.current_case is not None and not bool(self.current_case.get("folder_exists")):
                     message = f"Case folder is missing; required {MODALITY_LABELS[modality]} AffineRestored file is unavailable.\nExpected: {expected}"
                 else:
                     message = f"Required {MODALITY_LABELS[modality]} AffineRestored file is missing.\nExpected: {expected}"
@@ -8090,6 +8674,7 @@ class MicrobleedViewer(QMainWindow):
         self._refresh_contrast_dialog()
         self._apply_target_to_views(recenter=True)
         self._toggle_crosshair()
+        self._apply_overlays_for_modality()
 
     def _toggle_crosshair(self) -> None:
         for panel in self.view_panels.values():
@@ -8281,8 +8866,9 @@ class MicrobleedViewer(QMainWindow):
             if self.selected_target is not None
             else 1
         )
+        shown = self.label_volume if self.grid_matches_labels(self.current_modality) else None
         for panel in self.view_panels.values():
-            panel.canvas.set_label_volume(self.label_volume, value)
+            panel.canvas.set_label_volume(shown, value)
 
     def _selected_label_mask(self) -> np.ndarray | None:
         if self.label_volume is None or self.selected_target is None:
@@ -8826,7 +9412,11 @@ class MicrobleedViewer(QMainWindow):
             self.external_show_cb.toggle()
 
     def _apply_external_to_views(self) -> None:
-        visible = self.external_mask is not None and self.external_show_cb.isChecked()
+        visible = (
+            self.external_mask is not None
+            and self.external_show_cb.isChecked()
+            and self.grid_matches_labels(self.current_modality)
+        )
         compare = visible and self.external_compare_cb.isChecked()
         for panel in self.view_panels.values():
             panel.canvas.set_external_overlay(
@@ -9536,6 +10126,57 @@ class MicrobleedViewer(QMainWindow):
         return written
 
     # ---------------------------------------------------------------- tools --
+    def _looking_only_message(self, *, record: bool = False) -> str:
+        label = MODALITY_LABELS.get(self.current_modality, "This sequence")
+        usable = " or ".join(
+            MODALITY_LABELS[key]
+            for key in FIXED_BUTTON_ORDER
+            if can_segment(key) and self.volumes.get(key) is not None
+        ) or "a study sequence"
+        what = "record a position" if record else "segment"
+        return f"{label} is for looking only; switch to {usable} to {what}."
+
+    def grid_matches_labels(self, modality: str) -> bool:
+        """Whether masks can be drawn over this sequence where they belong.
+
+        A mask is an array on the label reference's voxel grid and is drawn by
+        index, so over an image on another grid it would sit in the wrong
+        place.  The study's sequences are checked when the case loads (see
+        ``_grid_mismatch``); an extra one -- an MPRAGE at its own resolution,
+        typically -- is checked here, and its masks are hidden if it differs.
+        """
+
+        if not is_extra(modality):
+            return True
+        volume = self.volumes.get(modality)
+        reference = self._label_reference()
+        if volume is None or reference is None:
+            return True
+        return tuple(volume.shape) == tuple(reference.shape) and bool(
+            np.allclose(np.asarray(volume.affine), np.asarray(reference.affine), atol=1e-3)
+        )
+
+    def _apply_overlays_for_modality(self) -> None:
+        """Show or hide every mask overlay for the sequence now on screen."""
+
+        if not hasattr(self, "external_show_cb"):
+            return
+        self._apply_labels_to_views()
+        self._apply_external_to_views()
+        fits = self.grid_matches_labels(self.current_modality)
+        for panel in self.view_panels.values():
+            panel.canvas.set_preview_mask(self.preview_mask if fits else None)
+        if is_extra(self.current_modality):
+            if self.active_tool in ("brush", "eraser"):
+                self.set_tool(None)
+            if not fits:
+                self._set_status(
+                    f"Masks are hidden on {MODALITY_LABELS[self.current_modality]}: "
+                    "it is not on the grid they were drawn on.",
+                    COLORS["dim"],
+                )
+        self._update_segment_availability()
+
     def segmentation_block(self) -> str | None:
         """Why this finding cannot be segmented right now, or ``None``.
 
@@ -9548,6 +10189,8 @@ class MicrobleedViewer(QMainWindow):
 
         if self.read_only:
             return "Read-only session: nothing can be saved in this window."
+        if is_extra(self.current_modality):
+            return self._looking_only_message()
         if self._grid_problem:
             return self._grid_problem
         if self.selected_target is None:
@@ -9917,7 +10560,7 @@ class MicrobleedViewer(QMainWindow):
         if variant is None:
             return
         ras = tuple(float(value) for value in variant["ras"])
-        self.marker_ras = ras
+        self.marker_ras = self._marker_position(self.selected_target, ras)
         if recenter:
             self.target_ras = ras
             self._set_coordinate_spins(ras)
@@ -9946,6 +10589,9 @@ class MicrobleedViewer(QMainWindow):
     def move_finding_here(self, *, snap: bool = True) -> None:
         """Record the crosshair position as this reader's correction."""
 
+        if is_extra(self.current_modality):
+            self._set_status(self._looking_only_message(record=True), COLORS["warn"])
+            return
         if self.selected_target is None:
             self._set_status("Select a finding before moving it.", COLORS["warn"])
             return
@@ -10177,7 +10823,9 @@ class MicrobleedViewer(QMainWindow):
         before_orientation = self.settings.orientation
         before_shortcuts = self.settings.shortcuts()
         before_semi_auto = self.settings.semi_automatic
-        dialog = SettingsDialog(self.settings, self)
+        dialog = SettingsDialog(
+            self.settings, self, db_key=self.database_key, db_name=self.database_name
+        )
         tabs = dialog.findChild(QTabWidget)
         if tabs is not None:
             tabs.setCurrentIndex(int(tab))
@@ -10197,6 +10845,13 @@ class MicrobleedViewer(QMainWindow):
             self._bind_shortcuts()
         else:
             self._refresh_shortcut_hints()
+        if dialog.extras_changed:
+            apply_extra_sequences(self.settings.extra_sequences(self.database_key))
+            self.rebuild_sequence_controls()
+            self._set_status("Sequences updated · reloading the case…", COLORS["accent"])
+            if self.current_case_id:
+                self.load_case(self.current_case_id, force=True)
+            return
         if self.settings.orientation != before_orientation:
             # Reorientation happens while a volume is read, so the case has to
             # be loaded again for the new display preset to take effect.
@@ -10434,13 +11089,21 @@ class MicrobleedViewer(QMainWindow):
         this window, gives the reader back, and opens the sign-in again.
         """
 
-        choices = ["reader"] if self.read_only else ["round", "reader"]
+        choices = ["reader", "database"] if self.read_only else ["round", "reader", "database"]
+        if not self.read_only and self._manages_cases():
+            choices.append("cases")
         choice = self._ask_switch_kind(choices)
         if choice not in choices:
             return False
+        if choice == "cases":
+            # Nothing is closed for this: the window stays on the same reader.
+            return self.add_new_cases() > 0
         if not self._confirm_dirty() or not self._confirm_unconfirmed_segmentations():
             return False
-        if choice == "reader":
+        if choice in ("reader", "database"):
+            # Either way this window closes and gives the reader back; the
+            # sign-in opens again, with its database list open for "database".
+            self.switch_database_requested = choice == "database"
             self.sign_in_again = True
             self.close()
             return True
@@ -10462,16 +11125,46 @@ class MicrobleedViewer(QMainWindow):
             else "Sign in as another reader…"
         )
         buttons[box.addButton(label, QMessageBox.ButtonRole.ActionRole)] = "reader"
+        if "database" in choices:
+            buttons[box.addButton("Another database…", QMessageBox.ButtonRole.ActionRole)] = "database"
+        if "cases" in choices:
+            buttons[box.addButton("Add new cases…", QMessageBox.ButtonRole.ActionRole)] = "cases"
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         return buttons.get(box.clickedButton())
+
+    def _manages_cases(self) -> bool:
+        """Whether this shared folder keeps a case log (it was made from a folder of cases)."""
+
+        if self._hub_sync is None:
+            return False
+        try:
+            return (self._hub_sync.workspace.hub.root / dataset_builder.CASES_FILE).is_file()
+        except OSError:
+            return False
+
+    def add_new_cases(self) -> int:
+        """Case folders that are not in the database yet, including ones left out before."""
+
+        workspace = self._hub_sync.workspace
+        added = offer_new_cases(self, workspace.hub, workspace, str(self.reader_id), ask_declined=True)
+        if added and (workspace.report or {}).get("source_changed"):
+            self._set_status(
+                f"Added {added} case(s). The workbook also has other changes you kept out at sign-in, "
+                "so they appear here after the next sign-in.",
+                COLORS["warn"],
+            )
+        elif added:
+            self._reload_case_list()
+            self._set_status(f"Added {added} case(s) to this database.", COLORS["success"])
+        return added
 
     def change_dataset(self) -> bool:
         """Open another study, ending the current review session cleanly."""
 
         if self._hub_sync is not None:
             self._set_status(
-                "Close and reopen the viewer to sign in as another reader or open another folder.",
+                "Use Switch… to sign in as another reader or open another database.",
                 COLORS["warn"],
             )
             return False
@@ -10565,6 +11258,9 @@ class MicrobleedViewer(QMainWindow):
         self.selected_target = None
         self.target_ras = None
         self.marker_ras = None
+        # Another database has its own extra sequences (or none).
+        apply_extra_sequences(self.settings.extra_sequences(self.database_key))
+        self.rebuild_sequence_controls()
         self.volumes = {modality: None for modality in MODALITY_ORDER}
         self.load_errors = {}
         self._review_dirty = False
@@ -10792,8 +11488,9 @@ class MicrobleedViewer(QMainWindow):
         self.preview_ras = tuple(float(value) for value in ras)
         self.preview_modality = self.current_modality
         self.preview_snapped_mm = float(snapped_by)
+        shown = mask if self.grid_matches_labels(self.current_modality) else None
         for panel in self.view_panels.values():
-            panel.canvas.set_preview_mask(mask)
+            panel.canvas.set_preview_mask(shown)
         self._refresh_preview_readout()
 
     def _on_grow_parameter_changed(self, _value: float) -> None:
@@ -11462,6 +12159,9 @@ class MicrobleedViewer(QMainWindow):
         self._set_status(f"Removed {label}{detail}.", COLORS["success"])
 
     def add_manual_microbleed(self) -> None:
+        if is_extra(self.current_modality):
+            self._set_status(self._looking_only_message(record=True), COLORS["warn"])
+            return
         if self.read_only:
             self._set_status("Read-only session: nothing can be saved in this window.", COLORS["warn"])
             return
@@ -11510,7 +12210,7 @@ class MicrobleedViewer(QMainWindow):
         self.volume_cache.clear()
         self._reload_case_list()
         if self.current_case_id:
-            self.current_case = get_case(self.db_path, self.current_case_id)
+            self.current_case = with_extra_paths(get_case(self.db_path, self.current_case_id), self.data_root)
             self.targets = list_targets(self.db_path, self.current_case_id, self.reader_id, self.review_round)
             self._populate_target_list()
             self._set_case_title(self.current_case or {"case_id": self.current_case_id, "source_count": len(self.targets), "file_status": ""})
@@ -11536,17 +12236,21 @@ class MicrobleedViewer(QMainWindow):
             return
         if self._closing and not self._writer.isRunning():
             return
+        # An extra sequence is this PC's alone, and this row is published to
+        # the shared folder: record the study sequence it stands beside, and
+        # no slices -- they are numbered on the extra's grid, not on SWI's.
+        on_extra = is_extra(self.current_modality)
         state = {
             "case_id": self.current_case_id,
             "target_id": self.selected_target["target_id"] if self.selected_target else None,
-            "modality": self.current_modality,
+            "modality": (self._label_reference_modality() or "swi") if on_extra else self.current_modality,
             # Not while a view is empty: it reports slice 0 then, and that
             # would be restored as where the reader was.  A case loading
             # from a NAS is empty long enough for the save timer to fire.
             **{
                 plane: (
                     self.view_panels[plane].canvas.slice_index
-                    if self.view_panels[plane].canvas.volume is not None
+                    if self.view_panels[plane].canvas.volume is not None and not on_extra
                     else None
                 )
                 for plane in ("axial", "coronal", "sagittal")
@@ -11560,6 +12264,11 @@ class MicrobleedViewer(QMainWindow):
                 "source_unverified": self.source_unverified_cb.isChecked(),
                 "adjudication": self.adjudication_cb.isChecked(),
                 "disagreement": self.disagreement_cb.isChecked(),
+                **{
+                    f"has_{key}": checkbox.isChecked()
+                    for key, checkbox in self.extra_filter_cbs.items()
+                    if key in EXTRA_SPECS
+                },
             },
         }
         db_path, session_id = self.db_path, self.session_id
@@ -11790,6 +12499,8 @@ def _report_source_state(report: dict[str, Any], dataset: Dataset) -> None:
         except SourceReadError as exc:
             QMessageBox.critical(None, "Could not import the workbook changes", str(exc))
             return
+        # Answered: later steps (adding cases from Switch…) may refresh freely.
+        report["source_changed"] = False
         removed = result["removed_from_workbook"]
         QMessageBox.information(
             None,
@@ -11814,20 +12525,62 @@ def _report_source_state(report: dict[str, Any], dataset: Dataset) -> None:
         )
 
 
-def configured_hub(config: dict | None) -> Path | None:
-    """The shared folder this installation uses, if any.
+def hub_display_name(shared: "hub_store.Hub") -> str:
+    """What a shared folder is called in lists: its study name, else its folder."""
 
-    The environment wins over config.json, as it does for every other path.
+    name = str((shared.dataset_config or {}).get("dataset_name") or "").strip()
+    return name or shared.root.name or str(shared.root)
+
+
+def configured_hub(config: dict | None, store: Any = None) -> Path | None:
+    """The shared folder to open, if any.
+
+    The environment first, as for every other path -- that is how a launcher
+    opens a second study.  Then the reader's own last choice, which lives in
+    their profile and so survives a new version unzipped into a new folder.
+    Last, config.json beside the program, which is where versions up to 1.2
+    kept it.
     """
 
-    given = os.environ.get("MICROBLEED_HUB") or str(((config or {}).get("paths") or {}).get("hub") or "")
-    given = given.strip()
+    given = os.environ.get("MICROBLEED_HUB", "").strip()
+    if given:
+        return Path(given).expanduser()
+    if store is not None:
+        current = workstation.current_hub(store)
+        if current is not None:
+            return current
+    given = str(((config or {}).get("paths") or {}).get("hub") or "").strip()
     return Path(given).expanduser() if given else None
 
 
-def remember_hub(config: dict, root: Path, *, path: Path | None = None) -> dict:
-    """Write down that this installation reads from a shared folder."""
+def adopt_legacy_hub(settings: "ViewerSettings", config: dict | None) -> None:
+    """Copy a shared folder named in config.json into the reader's list, once."""
 
+    given = str(((config or {}).get("paths") or {}).get("hub") or "").strip()
+    workstation.adopt_config_hub(settings.store, Path(given).expanduser() if given else None)
+
+
+def remember_hub(
+    config: dict,
+    root: Path,
+    *,
+    path: Path | None = None,
+    store: Any = None,
+    shared: "hub_store.Hub | None" = None,
+) -> dict:
+    """Write down that this installation reads from a shared folder.
+
+    In the reader's list (when given their settings) and, as before, in
+    config.json -- so going back to an older version still finds it.
+    """
+
+    if store is not None:
+        workstation.remember_hub(
+            store,
+            Path(root),
+            shared.hub_id if shared is not None else "",
+            hub_display_name(shared) if shared is not None else Path(root).name,
+        )
     config = dict(config)
     config["paths"] = {**(config.get("paths") or {}), "hub": str(root)}
     try:
@@ -11841,32 +12594,486 @@ def remember_hub(config: dict, root: Path, *, path: Path | None = None) -> dict:
     return config
 
 
-def run_shared_folder(app: QApplication, settings: ViewerSettings, root: Path) -> int:
-    """Start on a shared folder: sign in, prepare this PC's copy, open the window."""
+def open_hub_folder(folder: str | Path) -> "hub_store.Hub":
+    """Open a folder the reader picked, with an error that says what it is not."""
+
+    folder = Path(folder)
+    try:
+        reachable = folder.is_dir()
+    except OSError:
+        reachable = False
+    if not reachable:
+        raise hub_store.HubUnavailable(f"The shared folder cannot be reached: {folder}")
+    if not hub_store.is_hub(folder):
+        raise hub_store.HubError(
+            f"{folder} is not a shared review folder (it has no {hub_store.HUB_FILE}). "
+            "Pick the folder that holds hub.json."
+        )
+    return hub_store.Hub.open(folder)
+
+
+def current_dataset_config() -> dict:
+    """The dataset shape the store is using now, as a config dict."""
+
+    import review_store as store
+
+    return dataset_config.validate(
+        {
+            "workbook": {"sheet": store.MAIN_SHEET, "columns": dict(store.SOURCE_COLUMNS)},
+            "sequences": {
+                key: {
+                    "label": MODALITY_SPECS[key]["label"],
+                    "short": MODALITY_SPECS[key].get("short", MODALITY_SPECS[key]["label"]),
+                    "suffix": MODALITY_SPECS[key]["suffixes"][0],
+                    "required": bool(MODALITY_SPECS[key].get("required", True)),
+                    "segmentable": bool(MODALITY_SPECS[key].get("segmentable", True)),
+                }
+                for key in dataset_config.SEQUENCE_ORDER
+            },
+        }
+    )
+
+
+class NewDatabaseDialog(QDialog):
+    """Make a shared database from a folder of cases (see dataset_builder).
+
+    The endings start from the database open now, since a subset pulled out
+    of a study is named like the study; the counts beside them say at once
+    whether they fit this folder.
+    """
+
+    def __init__(self, scan: "dataset_builder.FolderScan", config: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.scan = scan
+        self.config = dataset_config.validate(config)
+        self.created: hub_store.Hub | None = None
+        self.setWindowTitle("Microbleed Review · New database")
+        self.setMinimumWidth(620)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.addWidget(_label("Create a database from this folder", color=COLORS["accent"], bold=True, size=15))
+        layout.addWidget(
+            _label(
+                "This folder has no hub.json yet. Creating a database here writes a findings workbook, "
+                "hub.json and cases.json beside the Data folder, and folders for each reader's work. "
+                "The images are not touched.",
+                color=COLORS["dim"],
+                size=9,
+            )
+        )
+        form = QFormLayout()
+        form.addRow("Folder:", _label(str(scan.work), wrap=True))
+        form.addRow("Images:", _label(str(scan.data), wrap=True))
+        self.name_edit = QLineEdit(self.config.get("dataset_name") or scan.work.name)
+        form.addRow("Name:", self.name_edit)
+        layout.addLayout(form)
+
+        box = QGroupBox("Sequences: how the files end")
+        grid = QGridLayout(box)
+        self.suffix_edits: dict[str, QLineEdit] = {}
+        self.required_boxes: dict[str, QCheckBox] = {}
+        self.match_labels: dict[str, QLabel] = {}
+        for row, key in enumerate(dataset_config.SEQUENCE_ORDER):
+            entry = self.config["sequences"][key]
+            grid.addWidget(QLabel(entry["label"]), row, 0)
+            edit = QLineEdit(entry["suffix"])
+            edit.editingFinished.connect(self.rescan)
+            grid.addWidget(edit, row, 1)
+            required = QCheckBox("required")
+            required.setChecked(bool(entry["required"]))
+            required.toggled.connect(lambda _on=False: self.rescan())
+            grid.addWidget(required, row, 2)
+            matches = QLabel("")
+            grid.addWidget(matches, row, 3)
+            self.suffix_edits[key], self.required_boxes[key], self.match_labels[key] = edit, required, matches
+        grid.setColumnStretch(1, 1)
+        layout.addWidget(box)
+
+        self.summary_label = _label("", size=10)
+        layout.addWidget(self.summary_label)
+        self.skipped_list = QListWidget()
+        self.skipped_list.setMaximumHeight(90)
+        layout.addWidget(self.skipped_list)
+
+        self.workbooks = dataset_builder.find_workbooks(scan.work, self.config)
+        self.workbook_combo: QComboBox | None = None
+        self.use_workbook_box: QCheckBox | None = None
+        if self.workbooks:
+            group = QGroupBox("Findings already in this folder")
+            column = QVBoxLayout(group)
+            self.workbook_combo = QComboBox()
+            for item in self.workbooks:
+                self.workbook_combo.addItem(
+                    f"{item['path'].name}: {item['findings']} findings in {item['cases']} cases", str(item["path"])
+                )
+            column.addWidget(self.workbook_combo)
+            self.use_workbook_box = QCheckBox(
+                "Use these findings (cases without any get a case entry). "
+                "Untick to start from scratch. The workbook itself is not changed."
+            )
+            self.use_workbook_box.setChecked(True)
+            column.addWidget(self.use_workbook_box)
+            layout.addWidget(group)
+
+        self.error_label = _label("", color=COLORS["warn"], size=9)
+        layout.addWidget(self.error_label)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.create_button = buttons.addButton("Create database", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.create_button.clicked.connect(lambda _checked=False: self.create())
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._show(scan)
+
+    def chosen_config(self) -> dict:
+        config = dict(self.config)
+        config["dataset_name"] = self.name_edit.text().strip()
+        config["sequences"] = {
+            key: {
+                **self.config["sequences"][key],
+                "suffix": self.suffix_edits[key].text().strip(),
+                "required": self.required_boxes[key].isChecked(),
+            }
+            for key in dataset_config.SEQUENCE_ORDER
+        }
+        return dataset_config.validate(config)
+
+    def _show(self, scan: "dataset_builder.FolderScan") -> None:
+        for key in dataset_config.SEQUENCE_ORDER:
+            self.match_labels[key].setText(f"matches {scan.matches.get(key, 0)} of {scan.folders} folders")
+        self.summary_label.setText(
+            f"{len(scan.cases)} case(s) ready"
+            + (f" · {len(scan.skipped)} folder(s) left out, listed below" if scan.skipped else "")
+        )
+        self.skipped_list.clear()
+        for case, missing in sorted(scan.skipped.items()):
+            self.skipped_list.addItem(f"{case}: no {', '.join(missing)}")
+        self.skipped_list.setVisible(bool(scan.skipped))
+        self.create_button.setEnabled(bool(scan.cases) or bool(self.workbooks))
+
+    def rescan(self) -> None:
+        try:
+            config = self.chosen_config()
+            self.scan = dataset_builder.scan_folder(self.scan.work, config["sequences"])
+        except (dataset_config.ConfigError, hub_store.HubError) as exc:
+            self.error_label.setText(str(exc))
+            return
+        self.error_label.setText("")
+        self._show(self.scan)
+
+    def create(self) -> None:
+        self.rescan()
+        if self.error_label.text():
+            return
+        config = self.chosen_config()
+        if not config["dataset_name"]:
+            self.error_label.setText("Give the database a name.")
+            return
+        existing = None
+        if self.workbook_combo is not None and self.use_workbook_box is not None and self.use_workbook_box.isChecked():
+            existing = Path(str(self.workbook_combo.currentData()))
+        if not self.scan.cases and existing is None:
+            self.error_label.setText("No case folder has every required sequence; check the endings.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.created = dataset_builder.create_database(self.scan, config, existing_workbook=existing)
+        except hub_store.HubError as exc:
+            self.error_label.setText(str(exc))
+            return
+        except OSError as exc:
+            self.error_label.setText(f"Could not write in {self.scan.work}: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.accept()
+
+
+def open_or_create_hub(parent: QWidget | None, folder: str | Path) -> "hub_store.Hub | None":
+    """Open the shared folder a reader picked, or offer to make one there.
+
+    A folder of cases (``Data/<case>/``) without hub.json gets the New
+    database dialog; None means the reader cancelled it.  Anything else
+    raises HubError with what the folder is not.
+    """
+
+    folder = Path(folder)
+    if hub_store.is_hub(folder):
+        return open_hub_folder(folder)
+    located = dataset_builder.locate(folder)
+    if located is not None and hub_store.is_hub(located[0]):
+        return open_hub_folder(located[0])  # the Data folder of an existing database
+    if located is None:
+        try:
+            reachable = folder.is_dir()
+        except OSError:
+            reachable = False
+        if not reachable:
+            raise hub_store.HubUnavailable(f"The shared folder cannot be reached: {folder}")
+        raise hub_store.HubError(
+            f"{folder} is not a shared review folder (it has no {hub_store.HUB_FILE}), nor a folder "
+            "of cases to make one from. Pick the folder that holds hub.json, or one that holds a "
+            "Data folder with one folder per case."
+        )
+    # One listing per case folder; on the NAS a large folder takes a while.
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        scan = dataset_builder.scan_folder(folder, current_dataset_config()["sequences"])
+        dialog = NewDatabaseDialog(scan, current_dataset_config(), parent)
+    finally:
+        QApplication.restoreOverrideCursor()
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return dialog.created
+
+
+class DatabasePicker(QDialog):
+    """The shared folders this reader has used: open one, add one, forget one.
+
+    Shown when the folder the viewer was going to open cannot be opened (the
+    NAS is down, the folder moved) -- instead of a dead end.
+    """
+
+    PATH_ROLE = 256  # Qt.ItemDataRole.UserRole
+
+    def __init__(self, settings: "ViewerSettings", parent: QWidget | None = None, *, problem: str = "") -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.chosen: Path | None = None
+        self.setWindowTitle("Microbleed Review · Choose a database")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.addWidget(_label("Choose a database", color=COLORS["accent"], bold=True, size=15))
+        self.problem_label = _label(problem, color=COLORS["warn"], size=9)
+        self.problem_label.setWordWrap(True)
+        self.problem_label.setVisible(bool(problem))
+        layout.addWidget(self.problem_label)
+        self.database_list = QListWidget()
+        self.database_list.itemDoubleClicked.connect(lambda _item: self._open_selected())
+        layout.addWidget(self.database_list, 1)
+        self.error_label = _label("", color=COLORS["warn"], size=9)
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        open_button = buttons.addButton("Open", QDialogButtonBox.ButtonRole.AcceptRole)
+        add_button = buttons.addButton("Add shared folder…", QDialogButtonBox.ButtonRole.ActionRole)
+        forget_button = buttons.addButton("Forget", QDialogButtonBox.ButtonRole.ActionRole)
+        open_button.clicked.connect(lambda _checked=False: self._open_selected())
+        add_button.clicked.connect(lambda _checked=False: self._add_folder())
+        forget_button.clicked.connect(lambda _checked=False: self._forget_selected())
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._fill()
+
+    def _fill(self) -> None:
+        self.database_list.clear()
+        for entry in workstation.recent_hubs(self.settings.store):
+            item = QListWidgetItem(f"{entry['name']}\n{entry['path']}")
+            item.setData(self.PATH_ROLE, entry["path"])
+            self.database_list.addItem(item)
+        if self.database_list.count():
+            self.database_list.setCurrentRow(0)
+
+    def _selected_path(self) -> Path | None:
+        item = self.database_list.currentItem()
+        return Path(str(item.data(self.PATH_ROLE))) if item is not None else None
+
+    def _try_open(self, folder: Path) -> None:
+        try:
+            open_hub_folder(folder)
+        except hub_store.HubError as exc:
+            self.error_label.setText(str(exc))
+            return
+        self.chosen = folder
+        self.accept()
+
+    def _open_selected(self) -> None:
+        folder = self._selected_path()
+        if folder is None:
+            self.error_label.setText("Pick a database, or add a shared folder.")
+            return
+        self._try_open(folder)
+
+    def _ask_for_folder(self) -> str:
+        return QFileDialog.getExistingDirectory(self, "Choose the shared review folder")
+
+    def _add_folder(self) -> None:
+        folder = self._ask_for_folder()
+        if not folder:
+            return
+        try:
+            shared = open_or_create_hub(self, folder)
+        except hub_store.HubError as exc:
+            self.error_label.setText(str(exc))
+            return
+        if shared is not None:
+            self.chosen = shared.root
+            self.accept()
+
+    def _forget_selected(self) -> None:
+        folder = self._selected_path()
+        if folder is not None:
+            workstation.forget_hub(self.settings.store, folder)
+            self._fill()
+
+
+def bring_workspace_up_to_date(workspace: "hub_store.Workspace") -> dict[str, Any]:
+    """Take the shared workbook's new rows into this PC's copy, now."""
+
+    hub_store.atomic_copy(workspace.hub.workbook, workspace.source_xlsx)
+    result = reimport_source(workspace.work_db, workspace.source_xlsx)
+    refresh_inventory_store(workspace.work_db, workspace.hub.data_root)
+    return result
+
+
+def take_case_additions(shared: "hub_store.Hub", workspace: "hub_store.Workspace") -> bool:
+    """Import a workbook change without asking when adding cases made it.
+
+    The "workbook changed" question exists for a person editing findings by
+    hand.  Rows appended through the case log are cases a colleague added,
+    and every reader should simply have them.
+    """
+
+    report = workspace.report or {}
+    if not report.get("source_changed") or not dataset_builder.change_is_ours(shared, workspace.source_xlsx):
+        return False
+    try:
+        reimport_source(workspace.work_db, workspace.source_xlsx)
+        refresh_inventory_store(workspace.work_db, shared.data_root)
+    except (SourceReadError, OSError):
+        return False  # the usual question then says what is wrong
+    workspace.report = {**report, "source_changed": False}
+    return True
+
+
+def _ask_about_new_cases(parent: QWidget | None, cases: list[str], *, declined: list[str]) -> bool:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("New cases")
+    box.setText(f"Found {len(cases)} case folder(s) in the Data folder that are not in this database yet.")
+    shown = ", ".join(cases[:20]) + (f" … and {len(cases) - 20} more" if len(cases) > 20 else "")
+    box.setInformativeText(
+        f"{shown}\n\n"
+        + (f"{len(declined)} of them were left out before.\n\n" if declined else "")
+        + "Add them? Each gets a case entry, and every reader sees them from their next sign-in. "
+        "Who added them, and when, is recorded in cases.json."
+    )
+    add = box.addButton("Add", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return box.clickedButton() is add
+
+
+def offer_new_cases(
+    parent: QWidget | None,
+    shared: "hub_store.Hub",
+    workspace: "hub_store.Workspace",
+    reader: str,
+    *,
+    ask_declined: bool = False,
+) -> int:
+    """Ask about case folders the database does not have yet.  Returns how many were added.
+
+    Only for a shared folder with a case log.  At sign-in only folders nobody
+    has answered for are offered; from Switch… the ones left out before too.
+    "Not now" is written down, so the next reader is not asked again.
+    """
+
+    try:
+        new = dataset_builder.find_new_cases(shared)
+        log = dataset_builder.read_case_log(shared.root) if new is not None else None
+    except hub_store.HubError as exc:
+        if ask_declined:
+            QMessageBox.warning(parent, "Could not look for new cases", str(exc))
+        return 0
+    if new is None or log is None:
+        return 0
+    declined = dataset_builder.declined_cases(log) if ask_declined else []
+    offered = sorted(set(new) | set(declined))
+    if not offered:
+        if ask_declined:
+            QMessageBox.information(parent, "New cases", "Every complete case folder is already in this database.")
+        return 0
+    if not _ask_about_new_cases(parent, offered, declined=declined):
+        try:
+            dataset_builder.decline_cases(shared, new, by=reader)
+        except hub_store.HubError:
+            pass  # only means the question comes back next time
+        return 0
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        added = dataset_builder.add_cases(shared, offered, by=reader)
+    except (hub_store.HubError, SourceReadError, OSError) as exc:
+        QApplication.restoreOverrideCursor()
+        QMessageBox.warning(parent, "Could not add the cases", str(exc))
+        return 0
+    if not added:
+        QApplication.restoreOverrideCursor()
+        return 0
+    if (workspace.report or {}).get("source_changed"):
+        # The workbook also changed some other way since this copy was made:
+        # that keeps its own question (shown next), whose Import brings these
+        # cases in too.  Importing here would answer it for the reader.
+        QApplication.restoreOverrideCursor()
+        return len(added)
+    try:
+        bring_workspace_up_to_date(workspace)
+    except Exception as exc:  # noqa: BLE001 - the cases are in; only this PC's copy lags
+        QApplication.restoreOverrideCursor()
+        QMessageBox.warning(
+            parent,
+            "Cases added",
+            f"{len(added)} case(s) were added to the database, but this PC's copy could not be "
+            f"brought up to date: {exc}\n\nThey appear at the next sign-in.",
+        )
+        return len(added)
+    QApplication.restoreOverrideCursor()
+    return len(added)
+
+
+def run_shared_folder(app: QApplication, settings: ViewerSettings, root: Path) -> "int | Path":
+    """Start on a shared folder: sign in, prepare this PC's copy, open the window.
+
+    Returns the exit code, or the folder to go to when the reader chose
+    another database -- ``main`` starts over on it with a clean slate.
+    """
 
     try:
         shared = hub_store.Hub.open(root)
     except hub_store.HubError as exc:
-        QMessageBox.critical(
-            None,
-            "Shared folder unavailable",
-            f"{exc}\n\nCheck that this PC is connected to the NAS. To use a different "
-            "folder, change paths.hub in config.json.",
+        picker = DatabasePicker(
+            settings,
+            problem=f"{exc}\n\nCheck that this PC is connected to the lab drive, or choose "
+            "another database.",
         )
-        return 2
+        if picker.exec() != QDialog.DialogCode.Accepted or picker.chosen is None:
+            return 2
+        return picker.chosen
+    # The reader's own list only: config.json is written when a folder is
+    # chosen in the dataset dialog, as before, and not on every start -- the
+    # program's folder may well be read-only.
+    workstation.remember_hub(settings.store, shared.root, shared.hub_id, hub_display_name(shared))
     if shared.dataset_config:
         apply_dataset_config(shared.dataset_config)
+    focus_database = False
     while True:
         login = HubLoginDialog(
             shared,
             settings=settings,
             initial_reader=str(settings.store.value("session/last_reader", "") or ""),
+            focus_database=focus_database,
         )
-        if login.exec() != QDialog.DialogCode.Accepted or login.session is None or login.workspace is None:
+        accepted = login.exec() == QDialog.DialogCode.Accepted
+        if login.switch_to is not None:
+            return login.switch_to
+        if not accepted or login.session is None or login.workspace is None:
             return 0
         if login.reader_id:
             settings.store.setValue("session/last_reader", login.reader_id)
         workspace = login.workspace
+        take_case_additions(shared, workspace)
+        if not login.read_only and login.reader_id:
+            offer_new_cases(None, shared, workspace, login.reader_id)
         dataset = Dataset.create(workspace.source_xlsx, shared.data_root, workspace.work_db)
         _report_source_state(workspace.report, dataset)
         window = MicrobleedViewer(
@@ -11884,6 +13091,22 @@ def run_shared_folder(app: QApplication, settings: ViewerSettings, root: Path) -
         code = app.exec()
         if not window.sign_in_again:
             return code
+        focus_database = window.switch_database_requested
+
+
+def run_hubs(app: QApplication, settings: ViewerSettings, root: Path) -> int:
+    """Open a shared folder, and the next one each time the reader switches."""
+
+    result: int | Path = root
+    while isinstance(result, Path):
+        # Each folder starts from this installation's own dataset shape, so a
+        # folder without one does not inherit the last folder's.
+        try:
+            apply_dataset_config(dataset_config.load())
+        except dataset_config.ConfigError:
+            apply_dataset_config(None)
+        result = run_shared_folder(app, settings, result)
+    return int(result)
 
 
 def _remember_config(config: dict, dataset: Dataset) -> dict:
@@ -11939,9 +13162,12 @@ def main() -> int:
             "fix the file or set the format in the dataset dialog.",
         )
         config = apply_dataset_config(None)
-    hub_root = configured_hub(config)
+    # Versions up to 1.2 kept the shared folder in config.json beside the
+    # program; bring it into the reader's own list so nobody has to re-link.
+    adopt_legacy_hub(settings, config)
+    hub_root = configured_hub(config, settings.store)
     if hub_root is not None:
-        return run_shared_folder(app, settings, hub_root)
+        return run_hubs(app, settings, hub_root)
     # The launcher's environment decides the starting dataset; another one can
     # be opened from the reader dialog before any review begins.
     dataset = default_dataset(config)
@@ -11962,7 +13188,7 @@ def main() -> int:
                 return 2
             if chooser.hub_root is not None:
                 remember_hub(chooser.config, chooser.hub_root)
-                return run_shared_folder(app, settings, chooser.hub_root)
+                return run_hubs(app, settings, chooser.hub_root)
             if chooser.dataset is None:
                 return 2
             dataset = chooser.dataset
@@ -11985,7 +13211,7 @@ def main() -> int:
         accepted = chooser.exec() == QDialog.DialogCode.Accepted
         if accepted and chooser.hub_root is not None:
             remember_hub(chooser.config, chooser.hub_root)
-            return run_shared_folder(app, settings, chooser.hub_root)
+            return run_hubs(app, settings, chooser.hub_root)
         if accepted and chooser.dataset is not None:
             dataset = chooser.dataset
             config = _remember_config(chooser.config, dataset)
