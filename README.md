@@ -45,12 +45,34 @@ Input format, with a working example file: [`examples/`](examples/README.md).
 
 ### Updating
 
-Unzip the new version over the old folder, or anywhere else. Nothing a reader
-has done lives in the program's folder when reading from a shared folder: their
-work is in the shared folder and in a copy under `%LOCALAPPDATA%`, and the list
-of shared folders they use is in their own settings, so a new version opens
-where the old one left off without re-linking. Readers still on an older
-version can keep working on the same shared folder meanwhile.
+Nothing a reader has done lives in the program's folder when reading from a
+shared folder: the work is in the shared folder and in a copy under
+`%LOCALAPPDATA%\MicrobleedReview`, and preferences, shortcuts and (from v1.3.0)
+the list of shared folders are in `%APPDATA%\MicrobleedReview\Viewer.ini`.
+Readers still on an older version can keep working on the same shared folder
+meanwhile.
+
+**Standalone version** (the zip):
+
+1. Close the viewer. If it says work is still waiting to be sent, let it finish.
+2. Rename the old folder, e.g. to `MicrobleedReviewViewer_old`.
+3. Unzip the new version where the old one was, under the old name, so
+   shortcuts keep working.
+4. **Coming from v1.2.0 or earlier:** copy `config.json` from the old folder
+   into the new one, next to `MicrobleedReviewViewer.exe`. Those versions kept
+   the shared folder there; the new version reads it once on its first start
+   and remembers it in your own settings. Later updates don't need this step.
+5. Start the new `MicrobleedReviewViewer.exe`. Once it works, delete the old
+   folder.
+
+Unzipping straight over the old folder also works, but files the new version
+no longer uses stay behind in `_internal\`; a fresh folder is cleaner and easy
+to go back from. If `config.json` was left behind, nothing is lost: choose
+`…` → **Add shared folder…** at the sign-in and pick the shared folder once.
+
+**From source:** close the viewer, then `git pull` (or replace the code files)
+in the same folder. `config.json` and `local.ps1` stay where they are. Run
+`install.bat` again only if `requirements.txt` changed.
 
 ## Your data, not ours
 
